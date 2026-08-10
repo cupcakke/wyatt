@@ -1,7 +1,7 @@
 # JAIDE — Kód DeepWiki
 
 
-Ez a dokumentum a confetti repó teljes forráskód-áttekintése magyar nyelven. A repó a jaide rendszer kódját tartalmazza. A dokumentum hat fejezetre oszlik, minden fejezet a forráskódra hivatkozik.
+Ez a dokumentum a wyatt repó teljes forráskód-áttekintése magyar nyelven. A repó a jaide rendszer kódját tartalmazza. A dokumentum hat fejezetre oszlik, minden fejezet a forráskódra hivatkozik.
 
 <details><summary>Relevant source files</summary>
 
@@ -72,7 +72,7 @@ Ez a dokumentum a confetti repó teljes forráskód-áttekintése magyar nyelven
 
 ## A repó és a szoftver
 
-A repó neve confetti, a benne lévő szoftver neve jaide. A build.zig.zon a nevet, a fingerprintet,
+A repó neve wyatt, a benne lévő szoftver neve jaide. A build.zig.zon a nevet, a fingerprintet,
 a 40.0.0 verziót és a 0.14.1 minimális Zig verziót adja meg. A dependencies mező üres, vagyis a
 rendszer nem hivatkozik külső ML könyvtárra. Az egyetlen külső kód a Futhark oldalon a
 diku-dk sorts 0.6.1 csomag, amelyet a futhark.pkg ír elő, és amelyet a futhark_kernels.fut topk
