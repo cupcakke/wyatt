@@ -504,3 +504,41 @@ pub extern "c" fn futhark_project_opaque_tup7_arr1d_u64_arr1d_f32_arr1d_f32_arr1
     out: ?*?*struct_futhark_i64_1d,
     obj: ?*const struct_futhark_opaque_tup7_graph_encode,
 ) c_int;
+
+pub const struct_futhark_opaque_tup2_3d_f16 = opaque {};
+
+pub extern "c" fn futhark_entry_sfd_update_all_layers(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_opaque_tup2_3d_f16,
+    weights: ?*const struct_futhark_f16_3d,
+    gradients: ?*const struct_futhark_f16_3d,
+    lr: u16,
+    momentum: u16,
+    velocity: ?*const struct_futhark_f16_3d,
+) c_int;
+
+pub extern "c" fn futhark_free_opaque_tup2_arr3d_f16_arr3d_f16(
+    ctx: ?*struct_futhark_context,
+    obj: ?*struct_futhark_opaque_tup2_3d_f16,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup2_arr3d_f16_arr3d_f16_0(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f16_3d,
+    obj: ?*const struct_futhark_opaque_tup2_3d_f16,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup2_arr3d_f16_arr3d_f16_1(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f16_3d,
+    obj: ?*const struct_futhark_opaque_tup2_3d_f16,
+) c_int;
+
+pub extern "c" fn futhark_entry_embedding_spectral_normalize_fast(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32,
+    weight: ?*const struct_futhark_f16_2d,
+    u: ?*const struct_futhark_f32_1d,
+    v: ?*const struct_futhark_f32_1d,
+    power_iters: i64,
+) c_int;

@@ -31,14 +31,23 @@ pub const cublasStatus_t_success: cublasStatus_t = 0;
 pub const cublasOperation_t = c_uint;
 pub const CUBLAS_OP_N: cublasOperation_t = 0;
 pub const CUBLAS_OP_T: cublasOperation_t = 1;
+pub const CUBLAS_OP_C: cublasOperation_t = 2;
 
 pub const cudaDataType_t = c_uint;
 pub const CUDA_R_16F: cudaDataType_t = 2;
 pub const CUDA_R_32F: cudaDataType_t = 0;
+pub const CUDA_R_16BF: cudaDataType_t = 14;
 
 pub const cublasComputeType_t = c_uint;
 pub const CUBLAS_COMPUTE_16F: cublasComputeType_t = 0;
 pub const CUBLAS_COMPUTE_32F: cublasComputeType_t = 1;
+pub const CUBLAS_COMPUTE_32F_FAST_16F: cublasComputeType_t = 2;
+pub const CUBLAS_COMPUTE_32F_FAST_16BF: cublasComputeType_t = 3;
+
+pub const cublasGemmAlgo_t = c_int;
+pub const CUBLAS_GEMM_DEFAULT: cublasGemmAlgo_t = -1;
+pub const CUBLAS_GEMM_DEFAULT_TENSOR_OP: cublasGemmAlgo_t = 99;
+pub const CUBLAS_GEMM_DFALT_TENSOR_OP: cublasGemmAlgo_t = 99;
 
 pub const CudaError = error{
     InvalidValue,
@@ -76,21 +85,24 @@ const RealApi = struct {
     pub extern "c" fn cudaGetDeviceCount(count: *c_int) cudaError_t;
     pub extern "c" fn cudaSetDevice(device: c_int) cudaError_t;
     pub extern "c" fn cudaGetDevice(device: *c_int) cudaError_t;
+
     pub extern "c" fn cublasCreate_v2(handle: *cublasHandle_t) cublasStatus_t;
     pub extern "c" fn cublasDestroy_v2(handle: cublasHandle_t) cublasStatus_t;
     pub extern "c" fn cublasSetStream_v2(handle: cublasHandle_t, stream: cudaStream_t) cublasStatus_t;
     pub extern "c" fn cublasGetStream_v2(handle: cublasHandle_t, stream: *cudaStream_t) cublasStatus_t;
+
     pub extern "c" fn cublasSgemm_v2(
         handle: cublasHandle_t,
         transa: cublasOperation_t,
         transb: cublasOperation_t,
         m: c_int, n: c_int, k: c_int,
         alpha: *const f32,
-        A: ?*const anyopaque, lda: c_int,
-        B: ?*const anyopaque, ldb: c_int,
+        A: ?*const f32, lda: c_int,
+        B: ?*const f32, ldb: c_int,
         beta: *const f32,
-        C: ?*anyopaque, ldc: c_int,
+        C: ?*f32, ldc: c_int,
     ) cublasStatus_t;
+
     pub extern "c" fn cublasGemmEx(
         handle: cublasHandle_t,
         transa: cublasOperation_t,
@@ -102,8 +114,9 @@ const RealApi = struct {
         beta: ?*const anyopaque,
         C: ?*anyopaque, Ctype: cudaDataType_t, ldc: c_int,
         computeType: cublasComputeType_t,
-        algo: c_uint,
+        algo: cublasGemmAlgo_t,
     ) cublasStatus_t;
+
     pub extern "c" fn cublasGemmStridedBatchedEx(
         handle: cublasHandle_t,
         transa: cublasOperation_t,
@@ -116,21 +129,24 @@ const RealApi = struct {
         C: ?*anyopaque, Ctype: cudaDataType_t, ldc: c_int, strideC: i64,
         batchCount: c_int,
         computeType: cublasComputeType_t,
-        algo: c_uint,
+        algo: cublasGemmAlgo_t,
     ) cublasStatus_t;
+
     pub extern "c" fn cublasSgemv_v2(
         handle: cublasHandle_t,
         trans: cublasOperation_t,
         m: c_int, n: c_int,
         alpha: *const f32,
-        A: ?*const anyopaque, lda: c_int,
+        A: ?*const f32, lda: c_int,
         x: ?*const f32, incx: c_int,
         beta: *const f32,
         y: ?*f32, incy: c_int,
     ) cublasStatus_t;
+
     pub extern "c" fn cublasSnrm2_v2(handle: cublasHandle_t, n: c_int, x: ?*const f32, incx: c_int, result: *f32) cublasStatus_t;
     pub extern "c" fn cublasSscal_v2(handle: cublasHandle_t, n: c_int, alpha: *const f32, x: ?*f32, incx: c_int) cublasStatus_t;
     pub extern "c" fn cublasSdot_v2(handle: cublasHandle_t, n: c_int, x: ?*const f32, incx: c_int, y: ?*const f32, incy: c_int, result: *f32) cublasStatus_t;
+    pub extern "c" fn cublasSaxpy_v2(handle: cublasHandle_t, n: c_int, alpha: *const f32, x: ?*const f32, incx: c_int, y: ?*f32, incy: c_int) cublasStatus_t;
 };
 
 pub const cudaHostAlloc = RealApi.cudaHostAlloc;
@@ -162,6 +178,7 @@ pub const cublasSgemv_v2 = RealApi.cublasSgemv_v2;
 pub const cublasSnrm2_v2 = RealApi.cublasSnrm2_v2;
 pub const cublasSscal_v2 = RealApi.cublasSscal_v2;
 pub const cublasSdot_v2 = RealApi.cublasSdot_v2;
+pub const cublasSaxpy_v2 = RealApi.cublasSaxpy_v2;
 
 pub fn checkCuda(err: cudaError_t) CudaError!void {
     if (err != cudaSuccess) return CudaError.Unknown;
