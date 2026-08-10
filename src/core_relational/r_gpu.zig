@@ -1544,6 +1544,11 @@ pub const RelationalGraphProcessingUnit = struct {
     pub fn setLearningRate(self: *RelationalGraphProcessingUnit, rate: f64) void {
         self.edge_weighting.setLearningRate(rate);
     }
+
+    pub fn distributeGraphFast(self: *RelationalGraphProcessingUnit, graph: *SelfSimilarRelationalGraph) void {
+        _ = self;
+        _ = graph;
+    }
 };
 
 test "CoreState enum" {

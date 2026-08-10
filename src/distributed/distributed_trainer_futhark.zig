@@ -173,7 +173,7 @@ pub const TrainerConfig = struct {
     tokenizer_factory: ?TokenizerFactory = null,
     esso_initial_temperature: f64 = 1.0,
     esso_cooling_rate: f64 = 0.995,
-    esso_max_iterations: usize = 1000,
+    esso_max_iterations: usize = 100,
     relational_gpu_rows: usize = 4,
     relational_gpu_columns: usize = 4,
     relational_pass_interval: usize = 50,
@@ -417,6 +417,8 @@ pub const DistributedTrainerFuthark = struct {
     vpu_lr_scale: f32,
     target_source: ?accel.EmbeddingAccelerator,
     shuffle_control_state: u64,
+    shuffle_mutex: std.Thread.Mutex,
+    relational_fast_mode: bool,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -504,6 +506,7 @@ pub const DistributedTrainerFuthark = struct {
         errdefer if (!accelerator_committed) accelerator_ptr.deinit();
 
         var gpu_embedding = try accel.EmbeddingAccelerator.init(
+            allocator,
             &accelerator_ptr.ctx,
             components.tokenizer.next_token_id,
             actual_model_dim,
@@ -518,14 +521,7 @@ pub const DistributedTrainerFuthark = struct {
             if (target_source) |*source| source.deinit();
         };
         if (config.target_source_frozen) {
-            const frozen_source_flat = try gpu_embedding.readWeightFlat(allocator);
-            defer allocator.free(frozen_source_flat);
-            target_source = try accel.EmbeddingAccelerator.initWithWeights(
-                &accelerator_ptr.ctx,
-                components.tokenizer.next_token_id,
-                actual_model_dim,
-                frozen_source_flat,
-            );
+            target_source = try gpu_embedding.cloneDevice();
         }
 
         const crev_kernel_ptr = try allocator.create(ChaosCoreKernel);
@@ -672,6 +668,8 @@ pub const DistributedTrainerFuthark = struct {
             .vpu_lr_scale = 1.0,
             .target_source = target_source,
             .shuffle_control_state = config.embedding_seed ^ 0x5DEECE66D,
+            .shuffle_mutex = .{},
+            .relational_fast_mode = if (std.posix.getenv("JAIDE_RELATIONAL_FAST")) |v| std.mem.eql(u8, v, "1") else true,
         };
         target_source_committed = true;
 
@@ -825,6 +823,7 @@ pub const DistributedTrainerFuthark = struct {
 
     pub fn reinitEmbedding(self: *DistributedTrainerFuthark) !void {
         var new_gpu_embedding = try accel.EmbeddingAccelerator.init(
+            self.allocator,
             &self.accelerator.ctx,
             self.tokenizer.next_token_id,
             self.model_dim,
@@ -838,14 +837,7 @@ pub const DistributedTrainerFuthark = struct {
         self.vocab_size = self.tokenizer.next_token_id;
 
         if (self.config.target_source_frozen) {
-            const frozen_source_flat = try self.gpu_embedding.?.readWeightFlat(self.allocator);
-            defer self.allocator.free(frozen_source_flat);
-            var new_target_source = try accel.EmbeddingAccelerator.initWithWeights(
-                &self.accelerator.ctx,
-                self.tokenizer.next_token_id,
-                self.model_dim,
-                frozen_source_flat,
-            );
+            var new_target_source = try self.gpu_embedding.?.cloneDevice();
             errdefer new_target_source.deinit();
             if (self.target_source) |*old| old.deinit();
             self.target_source = new_target_source;
@@ -1421,11 +1413,14 @@ pub const DistributedTrainerFuthark = struct {
                 if (prepared_next) |*prepared| prepared.deinit();
                 return TrainerError.InvalidLoss;
             }
-            if (step_result.sample_weight > 0.0) {
-                total_weighted_loss += @as(f64, step_result.loss) * step_result.sample_weight;
-                total_sample_weight += step_result.sample_weight;
-                self.global_step = try std.math.add(u64, self.global_step, 1);
-            }
+            total_weighted_loss += @as(f64, step_result.loss) * step_result.sample_weight;
+            total_sample_weight += step_result.sample_weight;
+            const local_step_increment: u64 = if (step_result.sample_weight > 0.0) 1 else 0;
+            const global_step_increment = if (self.coordinator.world_size > 1)
+                try self.allReduceMaximumU64(local_step_increment)
+            else
+                local_step_increment;
+            self.global_step = try std.math.add(u64, self.global_step, global_step_increment);
 
             if (self.coordinator.isRoot() and (self.global_step <= 50 or self.global_step % 10 == 0)) {
                 std.debug.print("[Step {d}] Loss: {d:.6} | Recon: {d:.6}\n", .{
@@ -1526,9 +1521,11 @@ pub const DistributedTrainerFuthark = struct {
             };
         }
 
-        if (!has_tokens) return;
+        if (self.coordinator.world_size <= 1 and !has_tokens) return;
 
-        var graph_embeddings_opt: ?std.ArrayList(core_relational.F64x4) = self.vpu.computeGraphEmbeddings(self.nsir_graph) catch |err| blk: {
+        var local_vpu_scale_updated: bool = false;
+        if (has_tokens) {
+            var graph_embeddings_opt: ?std.ArrayList(core_relational.F64x4) = self.vpu.computeGraphEmbeddings(self.nsir_graph) catch |err| blk: {
             std.debug.print("[Rank {d}] WARN: VPU.computeGraphEmbeddings failed: {}\n", .{ self.coordinator.rank, err });
             break :blk null;
         };
@@ -1554,6 +1551,7 @@ pub const DistributedTrainerFuthark = struct {
                     if (std.math.isFinite(scale_candidate) and scale_candidate > 0.0) {
                         self.vpu_lr_scale = scale_candidate;
                     }
+                    local_vpu_scale_updated = true;
                 }
             }
         }
@@ -1572,6 +1570,8 @@ pub const DistributedTrainerFuthark = struct {
                 self.vpu_lr_scale = @min(2.0, @max(0.5, shared_scale[0]));
             }
         }
+
+        if (!has_tokens) return;
 
         fnds_block: {
             const tree_id = self.ensureTrainingFndsTree() catch |err| {
@@ -1625,21 +1625,25 @@ pub const DistributedTrainerFuthark = struct {
             }
         }
 
-        self.r_gpu.distributeGraph(self.nsir_graph) catch |err| {
-            std.debug.print("[Rank {d}] WARN: r_gpu.distributeGraph failed: {}\n", .{ self.coordinator.rank, err });
-        };
-
-        {
-            var orchestrator = ReasoningOrchestrator.init(
-                self.allocator,
-                self.nsir_graph,
-                &self.esso,
-                self.crev_kernel,
-            );
-            defer orchestrator.deinit();
-            _ = orchestrator.runHierarchicalReasoning(self.config.reasoning_cycles) catch |err| {
-                std.debug.print("[Rank {d}] WARN: runHierarchicalReasoning failed: {}\n", .{ self.coordinator.rank, err });
+        if (self.relational_fast_mode) {
+            self.r_gpu.distributeGraphFast(self.nsir_graph);
+        } else {
+            self.r_gpu.distributeGraph(self.nsir_graph) catch |err| {
+                std.debug.print("[Rank {d}] WARN: r_gpu.distributeGraph failed: {}\n", .{ self.coordinator.rank, err });
             };
+
+            {
+                var orchestrator = ReasoningOrchestrator.init(
+                    self.allocator,
+                    self.nsir_graph,
+                    &self.esso,
+                    self.crev_kernel,
+                );
+                defer orchestrator.deinit();
+                _ = orchestrator.runHierarchicalReasoning(self.config.reasoning_cycles) catch |err| {
+                    std.debug.print("[Rank {d}] WARN: runHierarchicalReasoning failed: {}\n", .{ self.coordinator.rank, err });
+                };
+            }
         }
 
         {
@@ -1798,15 +1802,21 @@ pub const DistributedTrainerFuthark = struct {
         }
 
         if (self.config.shuffle_target_control) {
+            self.shuffle_mutex.lock();
+            var local_shuffle_state = self.shuffle_control_state;
+            self.shuffle_mutex.unlock();
             var permute_index: usize = flat_target_tokens.len;
             while (permute_index > 1) {
                 permute_index -= 1;
-                self.shuffle_control_state = self.shuffle_control_state *% 6364136223846793005 +% 1442695040888963407;
-                const draw: usize = @intCast((self.shuffle_control_state >> 33) % @as(u64, @intCast(permute_index + 1)));
+                local_shuffle_state = local_shuffle_state *% 6364136223846793005 +% 1442695040888963407;
+                const draw: usize = @intCast((local_shuffle_state >> 33) % @as(u64, @intCast(permute_index + 1)));
                 const swap = flat_target_tokens[permute_index];
                 flat_target_tokens[permute_index] = flat_target_tokens[draw];
                 flat_target_tokens[draw] = swap;
             }
+            self.shuffle_mutex.lock();
+            self.shuffle_control_state = local_shuffle_state;
+            self.shuffle_mutex.unlock();
         }
 
         return PreparedBatch{
@@ -1841,7 +1851,11 @@ pub const DistributedTrainerFuthark = struct {
         const interval: u64 = std.math.cast(u64, self.config.relational_pass_interval) orelse return false;
         if (interval == 0) return false;
         const completed_step = std.math.add(u64, self.global_step, 1) catch return false;
-        return completed_step % interval == 0;
+        const local_should: u8 = if (completed_step % interval == 0) 1 else 0;
+        if (self.coordinator.world_size <= 1) return local_should != 0;
+        var flag = [1]f32{@as(f32, @floatFromInt(local_should))};
+        self.allReduceFloat32Values(flag[0..]) catch return false;
+        return flag[0] > 0.5;
     }
 
     fn reduceEmbeddingGradientInPlace(
@@ -2787,6 +2801,7 @@ pub const DistributedTrainerFuthark = struct {
         if (pending_emb_weight) |wf16| {
             loaded_gpu_embedding = try accel.EmbeddingAccelerator.initWithWeights(
                 &new_accelerator_ptr.ctx,
+                self.allocator,
                 pending_emb_vocab,
                 pending_emb_dim,
                 wf16,
@@ -2801,6 +2816,7 @@ pub const DistributedTrainerFuthark = struct {
         if (pending_target_weight) |target_f16| {
             loaded_target_source = try accel.EmbeddingAccelerator.initWithWeights(
                 &new_accelerator_ptr.ctx,
+                self.allocator,
                 pending_target_vocab,
                 pending_target_dim,
                 target_f16,

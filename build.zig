@@ -80,6 +80,8 @@ pub fn build(b: *std.Build) void {
         distributed_futhark_exe.linkSystemLibrary("cuda");
         distributed_futhark_exe.linkSystemLibrary("cudart");
         distributed_futhark_exe.linkSystemLibrary("nvrtc");
+        distributed_futhark_exe.linkSystemLibrary("cublas");
+        distributed_futhark_exe.linkSystemLibrary("cublasLt");
         distributed_futhark_exe.linkSystemLibrary("nccl");
         distributed_futhark_exe.linkSystemLibrary("m");
         distributed_futhark_exe.linkSystemLibrary("pthread");

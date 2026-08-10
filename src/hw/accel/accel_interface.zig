@@ -568,11 +568,18 @@ pub const RSFAccelerator = struct {
     ctx: FutharkContext,
     layers: []RSFLayer,
     layers_owner: std.mem.Allocator,
+    allocator: std.mem.Allocator,
     model_dim: usize,
     num_layers: usize,
     clip_min: f16,
     clip_max: f16,
     initialized: bool,
+    scratch_lengths_buf: []i64 = &[_]i64{},
+    scratch_lengths_cap: usize = 0,
+    scratch_token_buf: []i64 = &[_]i64{},
+    scratch_token_cap: usize = 0,
+    scratch_positions_buf: []i64 = &[_]i64{},
+    scratch_positions_cap: usize = 0,
 
     const Self = @This();
 
@@ -657,20 +664,57 @@ pub const RSFAccelerator = struct {
             layers_built += 1;
         }
 
+        const max_batch: usize = 2048;
+        const max_seq: usize = 1024;
+        const scratch_lengths_buf = allocator.alloc(i64, max_batch) catch return AccelError.AllocationFailed;
+        const scratch_token_buf = allocator.alloc(i64, max_batch * max_seq) catch {
+            allocator.free(scratch_lengths_buf);
+            return AccelError.AllocationFailed;
+        };
+        const scratch_positions_buf = allocator.alloc(i64, max_seq) catch {
+            allocator.free(scratch_lengths_buf);
+            allocator.free(scratch_token_buf);
+            return AccelError.AllocationFailed;
+        };
+        errdefer {
+            allocator.free(scratch_lengths_buf);
+            allocator.free(scratch_token_buf);
+            allocator.free(scratch_positions_buf);
+        }
+
         return Self{
             .ctx = ctx,
             .layers = layers,
             .layers_owner = allocator,
+            .allocator = allocator,
             .model_dim = model_dim,
             .num_layers = num_layers,
             .clip_min = @as(f16, -5.0),
             .clip_max = @as(f16, 5.0),
             .initialized = true,
+            .scratch_lengths_buf = scratch_lengths_buf,
+            .scratch_lengths_cap = max_batch,
+            .scratch_token_buf = scratch_token_buf,
+            .scratch_token_cap = max_batch * max_seq,
+            .scratch_positions_buf = scratch_positions_buf,
+            .scratch_positions_cap = max_seq,
         };
     }
 
     pub fn deinit(self: *Self) void {
         if (!self.initialized) return;
+        if (self.scratch_positions_buf.len > 0) {
+            self.allocator.free(self.scratch_positions_buf);
+            self.scratch_positions_buf = &[_]i64{};
+        }
+        if (self.scratch_token_buf.len > 0) {
+            self.allocator.free(self.scratch_token_buf);
+            self.scratch_token_buf = &[_]i64{};
+        }
+        if (self.scratch_lengths_buf.len > 0) {
+            self.allocator.free(self.scratch_lengths_buf);
+            self.scratch_lengths_buf = &[_]i64{};
+        }
 
         var i: usize = self.layers.len;
         while (i > 0) {
@@ -743,8 +787,8 @@ pub const RSFAccelerator = struct {
         if (inputs.dim0 != targets.dim0 or inputs.dim1 != targets.dim1 or inputs.dim2 != targets.dim2) return AccelError.InvalidDimensions;
         if (inputs.dim2 != self.model_dim or sequence_lengths.len != inputs.dim0) return AccelError.InvalidDimensions;
 
-        const lengths_i64 = std.heap.page_allocator.alloc(i64, sequence_lengths.len) catch return AccelError.AllocationFailed;
-        defer std.heap.page_allocator.free(lengths_i64);
+        const lengths_i64 = if (sequence_lengths.len <= self.scratch_lengths_cap) self.scratch_lengths_buf[0..sequence_lengths.len] else (self.allocator.alloc(i64, sequence_lengths.len) catch return AccelError.AllocationFailed);
+        defer if (sequence_lengths.len > self.scratch_lengths_cap) self.allocator.free(lengths_i64);
         for (sequence_lengths, 0..) |length, index| {
             if (length > inputs.dim1) return AccelError.InvalidDimensions;
             lengths_i64[index] = @intCast(length);
@@ -1365,25 +1409,47 @@ pub const EmbeddingAccelerator = struct {
     vocab_size: usize,
     dim: usize,
     initialized: bool,
+    allocator: std.mem.Allocator,
+    scratch_token_buf: []i64 = &[_]i64{},
+    scratch_token_cap: usize = 0,
+    scratch_lengths_buf: []i64 = &[_]i64{},
+    scratch_lengths_cap: usize = 0,
+    scratch_positions_buf: []i64 = &[_]i64{},
+    scratch_positions_cap: usize = 0,
 
     const Self = @This();
 
-    pub fn init(ctx: *FutharkContext, vocab_size: usize, dim: usize, seed: u64) AccelError!Self {
+    pub fn init(allocator: std.mem.Allocator, ctx: *FutharkContext, vocab_size: usize, dim: usize, seed: u64) AccelError!Self {
         if (ctx.ctx == null) return AccelError.NullPointer;
         if (vocab_size == 0 or dim == 0) return AccelError.InvalidDimensions;
 
         var rng = std.Random.DefaultPrng.init(seed);
         const rnd = rng.random();
         const total = vocab_size * dim;
-        const weight_data = std.heap.page_allocator.alloc(f16, total) catch return AccelError.AllocationFailed;
-        defer std.heap.page_allocator.free(weight_data);
+        const weight_data = allocator.alloc(f16, total) catch return AccelError.AllocationFailed;
+        defer allocator.free(weight_data);
         for (weight_data) |*v| {
             v.* = @floatCast((rnd.float(f32) - 0.5) * 0.02);
         }
 
         var weight = try FutharkArray2DF16.newFromFlat(ctx, weight_data, vocab_size, dim);
         errdefer weight.free(ctx);
-        const grad_weight = try FutharkArray2DF16.newZeros(ctx, vocab_size, dim, std.heap.page_allocator);
+        const grad_weight = try FutharkArray2DF16.newZeros(ctx, vocab_size, dim, allocator);
+
+        const max_batch: usize = 2048;
+        const max_seq: usize = 1024;
+        const scratch_token_buf = allocator.alloc(i64, max_batch * max_seq) catch return AccelError.AllocationFailed;
+        errdefer allocator.free(scratch_token_buf);
+        const scratch_lengths_buf = allocator.alloc(i64, max_batch) catch {
+            allocator.free(scratch_token_buf);
+            return AccelError.AllocationFailed;
+        };
+        errdefer allocator.free(scratch_lengths_buf);
+        const scratch_positions_buf = allocator.alloc(i64, max_seq) catch {
+            allocator.free(scratch_token_buf);
+            allocator.free(scratch_lengths_buf);
+            return AccelError.AllocationFailed;
+        };
 
         return Self{
             .ctx = ctx,
@@ -1392,6 +1458,13 @@ pub const EmbeddingAccelerator = struct {
             .vocab_size = vocab_size,
             .dim = dim,
             .initialized = true,
+            .allocator = allocator,
+            .scratch_token_buf = scratch_token_buf,
+            .scratch_token_cap = max_batch * max_seq,
+            .scratch_lengths_buf = scratch_lengths_buf,
+            .scratch_lengths_cap = max_batch,
+            .scratch_positions_buf = scratch_positions_buf,
+            .scratch_positions_cap = max_seq,
         };
     }
 
@@ -1399,7 +1472,79 @@ pub const EmbeddingAccelerator = struct {
         if (!self.initialized) return;
         self.grad_weight.free(self.ctx);
         self.weight.free(self.ctx);
+        if (self.scratch_positions_buf.len > 0) self.allocator.free(self.scratch_positions_buf);
+        if (self.scratch_lengths_buf.len > 0) self.allocator.free(self.scratch_lengths_buf);
+        if (self.scratch_token_buf.len > 0) self.allocator.free(self.scratch_token_buf);
         self.initialized = false;
+    }
+
+    pub fn cloneDevice(self: *Self) AccelError!Self {
+        if (!self.initialized or self.ctx.ctx == null) return AccelError.NullPointer;
+        const total_elements = self.vocab_size * self.dim;
+        const flat = self.allocator.alloc(f16, total_elements) catch return AccelError.AllocationFailed;
+        defer self.allocator.free(flat);
+        const rc_values = futhark.futhark_values_f16_2d(self.ctx.ctx, self.weight.arr, @ptrCast(flat.ptr));
+        if (rc_values != 0) return AccelError.FutharkValuesFailed;
+        const weight_copy = FutharkArray2DF16.newFromFlat(self.ctx, flat, self.vocab_size, self.dim) catch return AccelError.FutharkArrayNewFailed;
+        const grad_copy = FutharkArray2DF16.newZeros(self.ctx, self.vocab_size, self.dim, self.allocator) catch return AccelError.FutharkArrayNewFailed;
+
+        const max_batch: usize = 2048;
+        const max_seq: usize = 1024;
+        const st = self.allocator.alloc(i64, max_batch * max_seq) catch return AccelError.AllocationFailed;
+        errdefer self.allocator.free(st);
+        const sl = self.allocator.alloc(i64, max_batch) catch { self.allocator.free(st); return AccelError.AllocationFailed; };
+        errdefer self.allocator.free(sl);
+        const sp = self.allocator.alloc(i64, max_seq) catch { self.allocator.free(st); self.allocator.free(sl); return AccelError.AllocationFailed; };
+
+        return Self{
+            .ctx = self.ctx,
+            .weight = weight_copy,
+            .grad_weight = grad_copy,
+            .vocab_size = self.vocab_size,
+            .dim = self.dim,
+            .initialized = true,
+            .allocator = self.allocator,
+            .scratch_token_buf = st,
+            .scratch_token_cap = max_batch * max_seq,
+            .scratch_lengths_buf = sl,
+            .scratch_lengths_cap = max_batch,
+            .scratch_positions_buf = sp,
+            .scratch_positions_cap = max_seq,
+        };
+    }
+
+    pub fn initWithWeights(ctx: *FutharkContext, allocator: std.mem.Allocator, vocab_size: usize, dim: usize, weight_f16: []const f16) AccelError!Self {
+        if (ctx.ctx == null) return AccelError.NullPointer;
+        if (vocab_size == 0 or dim == 0) return AccelError.InvalidDimensions;
+        if (weight_f16.len != vocab_size * dim) return AccelError.InvalidDimensions;
+
+        var weight = try FutharkArray2DF16.newFromFlat(ctx, weight_f16, vocab_size, dim);
+        errdefer weight.free(ctx);
+        const grad_weight = try FutharkArray2DF16.newZeros(ctx, vocab_size, dim, allocator);
+
+        const max_batch: usize = 2048;
+        const max_seq: usize = 1024;
+        const scratch_token_buf = allocator.alloc(i64, max_batch * max_seq) catch return AccelError.AllocationFailed;
+        errdefer allocator.free(scratch_token_buf);
+        const scratch_lengths_buf = allocator.alloc(i64, max_batch) catch { allocator.free(scratch_token_buf); return AccelError.AllocationFailed; };
+        errdefer allocator.free(scratch_lengths_buf);
+        const scratch_positions_buf = allocator.alloc(i64, max_seq) catch { allocator.free(scratch_token_buf); allocator.free(scratch_lengths_buf); return AccelError.AllocationFailed; };
+
+        return Self{
+            .ctx = ctx,
+            .weight = weight,
+            .grad_weight = grad_weight,
+            .vocab_size = vocab_size,
+            .dim = dim,
+            .initialized = true,
+            .allocator = allocator,
+            .scratch_token_buf = scratch_token_buf,
+            .scratch_token_cap = max_batch * max_seq,
+            .scratch_lengths_buf = scratch_lengths_buf,
+            .scratch_lengths_cap = max_batch,
+            .scratch_positions_buf = scratch_positions_buf,
+            .scratch_positions_cap = max_seq,
+        };
     }
 
     pub fn forwardPadded(
@@ -1413,22 +1558,22 @@ pub const EmbeddingAccelerator = struct {
         const expected_tokens = std.math.mul(usize, sequence_lengths.len, sequence_length) catch return AccelError.InvalidDimensions;
         if (tokens.len != expected_tokens) return AccelError.InvalidDimensions;
 
-        const token_i64s = std.heap.page_allocator.alloc(i64, tokens.len) catch return AccelError.AllocationFailed;
-        defer std.heap.page_allocator.free(token_i64s);
+        const token_i64s = if (tokens.len <= self.scratch_token_cap) self.scratch_token_buf[0..tokens.len] else (self.allocator.alloc(i64, tokens.len) catch return AccelError.AllocationFailed);
+        defer if (tokens.len > self.scratch_token_cap) self.allocator.free(token_i64s);
         for (tokens, 0..) |token, index| {
             if (@as(usize, token) >= self.vocab_size) return AccelError.InvalidDimensions;
             token_i64s[index] = @intCast(token);
         }
 
-        const lengths_i64 = std.heap.page_allocator.alloc(i64, sequence_lengths.len) catch return AccelError.AllocationFailed;
-        defer std.heap.page_allocator.free(lengths_i64);
+        const lengths_i64 = if (sequence_lengths.len <= self.scratch_lengths_cap) self.scratch_lengths_buf[0..sequence_lengths.len] else (self.allocator.alloc(i64, sequence_lengths.len) catch return AccelError.AllocationFailed);
+        defer if (sequence_lengths.len > self.scratch_lengths_cap) self.allocator.free(lengths_i64);
         for (sequence_lengths, 0..) |length, index| {
             if (length > sequence_length) return AccelError.InvalidDimensions;
             lengths_i64[index] = @intCast(length);
         }
 
-        const positions_i64 = std.heap.page_allocator.alloc(i64, sequence_length) catch return AccelError.AllocationFailed;
-        defer std.heap.page_allocator.free(positions_i64);
+        const positions_i64 = if (sequence_length <= self.scratch_positions_cap) self.scratch_positions_buf[0..sequence_length] else (self.allocator.alloc(i64, sequence_length) catch return AccelError.AllocationFailed);
+        defer if (sequence_length > self.scratch_positions_cap) self.allocator.free(positions_i64);
         for (positions_i64, 0..) |*position, index| {
             position.* = @intCast(index);
         }
@@ -1475,15 +1620,15 @@ pub const EmbeddingAccelerator = struct {
         const expected_tokens = std.math.mul(usize, gradient_output.dim0, gradient_output.dim1) catch return AccelError.InvalidDimensions;
         if (tokens.len != expected_tokens) return AccelError.InvalidDimensions;
 
-        const token_i64s = std.heap.page_allocator.alloc(i64, tokens.len) catch return AccelError.AllocationFailed;
-        defer std.heap.page_allocator.free(token_i64s);
+        const token_i64s = if (tokens.len <= self.scratch_token_cap) self.scratch_token_buf[0..tokens.len] else (self.allocator.alloc(i64, tokens.len) catch return AccelError.AllocationFailed);
+        defer if (tokens.len > self.scratch_token_cap) self.allocator.free(token_i64s);
         for (tokens, 0..) |token, index| {
             if (@as(usize, token) >= self.vocab_size) return AccelError.InvalidDimensions;
             token_i64s[index] = @intCast(token);
         }
 
-        const lengths_i64 = std.heap.page_allocator.alloc(i64, sequence_lengths.len) catch return AccelError.AllocationFailed;
-        defer std.heap.page_allocator.free(lengths_i64);
+        const lengths_i64 = if (sequence_lengths.len <= self.scratch_lengths_cap) self.scratch_lengths_buf[0..sequence_lengths.len] else (self.allocator.alloc(i64, sequence_lengths.len) catch return AccelError.AllocationFailed);
+        defer if (sequence_lengths.len > self.scratch_lengths_cap) self.allocator.free(lengths_i64);
         for (sequence_lengths, 0..) |length, index| {
             if (length > gradient_output.dim1) return AccelError.InvalidDimensions;
             lengths_i64[index] = @intCast(length);
@@ -1546,8 +1691,8 @@ pub const EmbeddingAccelerator = struct {
         if (!self.initialized) return AccelError.NullPointer;
         if (self.ctx.ctx == null) return AccelError.NullPointer;
 
-        const token_i64s = std.heap.page_allocator.alloc(i64, tokens.len) catch return AccelError.AllocationFailed;
-        defer std.heap.page_allocator.free(token_i64s);
+        const token_i64s = if (tokens.len <= self.scratch_token_cap) self.scratch_token_buf[0..tokens.len] else (self.allocator.alloc(i64, tokens.len) catch return AccelError.AllocationFailed);
+        defer if (tokens.len > self.scratch_token_cap) self.allocator.free(token_i64s);
         for (token_i64s, 0..) |*t, i| {
             t.* = @intCast(@min(tokens[i], @as(u32, @intCast(self.vocab_size - 1))));
         }
@@ -1570,8 +1715,8 @@ pub const EmbeddingAccelerator = struct {
     pub fn backwardAndUpdate(self: *Self, tokens: []const u32, grad_output: *FutharkArray2DF16, lr: f16) AccelError!void {
         if (!self.initialized) return AccelError.NullPointer;
 
-        const token_i64s = std.heap.page_allocator.alloc(i64, tokens.len) catch return AccelError.AllocationFailed;
-        defer std.heap.page_allocator.free(token_i64s);
+        const token_i64s = if (tokens.len <= self.scratch_token_cap) self.scratch_token_buf[0..tokens.len] else (self.allocator.alloc(i64, tokens.len) catch return AccelError.AllocationFailed);
+        defer if (tokens.len > self.scratch_token_cap) self.allocator.free(token_i64s);
         for (token_i64s, 0..) |*t, i| {
             t.* = @intCast(@min(tokens[i], @as(u32, @intCast(self.vocab_size - 1))));
         }
@@ -1608,33 +1753,16 @@ pub const EmbeddingAccelerator = struct {
         self.weight.arr = new_weight;
         _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old_weight);
 
-        const zeroed_grad = try FutharkArray2DF16.newZeros(self.ctx, self.vocab_size, self.dim, std.heap.page_allocator);
+        const zeroed_grad = try FutharkArray2DF16.newZeros(self.ctx, self.vocab_size, self.dim, self.allocator);
         const old_g = self.grad_weight.arr;
         self.grad_weight.arr = zeroed_grad.arr;
         _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old_g);
     }
 
-    pub fn initWithWeights(ctx: *FutharkContext, vocab_size: usize, dim: usize, weight_f16: []const f16) AccelError!Self {
-        if (ctx.ctx == null) return AccelError.NullPointer;
-        if (vocab_size == 0 or dim == 0) return AccelError.InvalidDimensions;
-        if (weight_f16.len != vocab_size * dim) return AccelError.InvalidDimensions;
-        var weight = try FutharkArray2DF16.newFromFlat(ctx, weight_f16, vocab_size, dim);
-        errdefer weight.free(ctx);
-        const grad_weight = try FutharkArray2DF16.newZeros(ctx, vocab_size, dim, std.heap.page_allocator);
-        return Self{
-            .ctx = ctx,
-            .weight = weight,
-            .grad_weight = grad_weight,
-            .vocab_size = vocab_size,
-            .dim = dim,
-            .initialized = true,
-        };
-    }
-
     pub fn backwardAccumulate(self: *Self, tokens: []const u32, grad_output: *FutharkArray2DF16) AccelError!void {
         if (!self.initialized) return AccelError.NullPointer;
-        const token_i64s = std.heap.page_allocator.alloc(i64, tokens.len) catch return AccelError.AllocationFailed;
-        defer std.heap.page_allocator.free(token_i64s);
+        const token_i64s = if (tokens.len <= self.scratch_token_cap) self.scratch_token_buf[0..tokens.len] else (self.allocator.alloc(i64, tokens.len) catch return AccelError.AllocationFailed);
+        defer if (tokens.len > self.scratch_token_cap) self.allocator.free(token_i64s);
         for (token_i64s, 0..) |*t, i| {
             t.* = @intCast(@min(tokens[i], @as(u32, @intCast(self.vocab_size - 1))));
         }
@@ -1669,7 +1797,7 @@ pub const EmbeddingAccelerator = struct {
         const old_weight = self.weight.arr;
         self.weight.arr = new_weight;
         _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old_weight);
-        const zeroed_grad = try FutharkArray2DF16.newZeros(self.ctx, self.vocab_size, self.dim, std.heap.page_allocator);
+        const zeroed_grad = try FutharkArray2DF16.newZeros(self.ctx, self.vocab_size, self.dim, self.allocator);
         const old_g = self.grad_weight.arr;
         self.grad_weight.arr = zeroed_grad.arr;
         _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old_g);
@@ -1780,7 +1908,7 @@ pub const EmbeddingAccelerator = struct {
 
     pub fn resetGrad(self: *Self) AccelError!void {
         if (!self.initialized) return AccelError.NullPointer;
-        const zeroed = try FutharkArray2DF16.newZeros(self.ctx, self.vocab_size, self.dim, std.heap.page_allocator);
+        const zeroed = try FutharkArray2DF16.newZeros(self.ctx, self.vocab_size, self.dim, self.allocator);
         const old = self.grad_weight.arr;
         self.grad_weight.arr = zeroed.arr;
         self.grad_weight.rows = zeroed.rows;
