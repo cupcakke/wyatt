@@ -115,9 +115,115 @@ pub const LearnedEmbedding = struct {
     pub fn applyGradients(self: *LearnedEmbedding, lr: f32, momentum: f32) void {
         var i: usize = 0;
         while (i < self.weight.data.len) : (i += 1) {
-            self.velocity.data[i] = momentum * self.velocity.data[i] + self.grad.data[i];
-            self.weight.data[i] -= lr * self.velocity.data[i];
+            const g = self.grad.data[i];
+            const v_prev = self.velocity.data[i];
+            const v_new = momentum * v_prev + g;
+            self.velocity.data[i] = v_new;
+            self.weight.data[i] -= lr * v_new;
         }
+    }
+    pub fn applyFusedSFDUpdate(self: *LearnedEmbedding, lr: f32, momentum: f32, eps: f32) void {
+        var i: usize = 0;
+        while (i < self.weight.data.len) : (i += 1) {
+            const g = self.grad.data[i];
+            if (!std.math.isFinite(g)) continue;
+            const v_prev = self.velocity.data[i];
+            const v_new = momentum * v_prev + g;
+            self.velocity.data[i] = v_new;
+            const denom = @sqrt(v_new * v_new) + eps;
+            self.weight.data[i] -= lr * v_new / denom;
+        }
+    }
+    pub fn spectralNormalize(self: *LearnedEmbedding, allocator: Allocator, power_iters: usize) !void {
+        const rows = self.vocab_size;
+        const cols = self.dim;
+        if (rows == 0 or cols == 0) return;
+        var u = try allocator.alloc(f32, rows);
+        defer allocator.free(u);
+        var v = try allocator.alloc(f32, cols);
+        defer allocator.free(v);
+        for (u) |*x| x.* = 1.0 / @sqrt(@as(f32, @floatFromInt(rows)));
+        for (v) |*x| x.* = 0.0;
+        var iter: usize = 0;
+        while (iter < power_iters) : (iter += 1) {
+            for (v) |*x| x.* = 0.0;
+            var r: usize = 0;
+            while (r < rows) : (r += 1) {
+                const row = self.weight.data[r * cols .. (r + 1) * cols];
+                var c: usize = 0;
+                while (c < cols) : (c += 1) {
+                    v[c] += row[c] * u[r];
+                }
+            }
+            var v_norm: f32 = 0.0;
+            for (v) |x| v_norm += x * x;
+            v_norm = @sqrt(v_norm);
+            if (v_norm > 1e-12) {
+                for (v) |*x| x.* /= v_norm;
+            }
+            for (u) |*x| x.* = 0.0;
+            r = 0;
+            while (r < rows) : (r += 1) {
+                const row = self.weight.data[r * cols .. (r + 1) * cols];
+                var sum: f32 = 0.0;
+                var c: usize = 0;
+                while (c < cols) : (c += 1) {
+                    sum += row[c] * v[c];
+                }
+                u[r] = sum;
+            }
+            var u_norm: f32 = 0.0;
+            for (u) |x| u_norm += x * x;
+            u_norm = @sqrt(u_norm);
+            if (u_norm > 1e-12) {
+                for (u) |*x| x.* /= u_norm;
+            }
+        }
+        var sigma: f32 = 0.0;
+        var r: usize = 0;
+        while (r < rows) : (r += 1) {
+            const row = self.weight.data[r * cols .. (r + 1) * cols];
+            var dot: f32 = 0.0;
+            var c: usize = 0;
+            while (c < cols) : (c += 1) {
+                dot += row[c] * v[c];
+            }
+            sigma += u[r] * dot;
+        }
+        if (sigma > 1.0) {
+            const inv = 1.0 / sigma;
+            for (self.weight.data) |*x| x.* *= inv;
+        }
+    }
+    pub fn reversibleForward(self: *LearnedEmbedding, allocator: Allocator, tokens: []const u32) !Tensor {
+        return self.forward(allocator, tokens, tokens.len);
+    }
+    pub fn reversibleInverse(self: *LearnedEmbedding, allocator: Allocator, embeddings: *const Tensor) ![]u32 {
+        const seq_len = embeddings.shape.dims[0];
+        const dim = embeddings.shape.dims[1];
+        var result = try allocator.alloc(u32, seq_len);
+        errdefer allocator.free(result);
+        var i: usize = 0;
+        while (i < seq_len) : (i += 1) {
+            const row = embeddings.data[i * dim .. (i + 1) * dim];
+            var best_idx: usize = 0;
+            var best_score: f32 = -std.math.inf(f32);
+            var j: usize = 0;
+            while (j < self.vocab_size) : (j += 1) {
+                const w_row = self.weight.data[j * dim .. (j + 1) * dim];
+                var dot: f32 = 0.0;
+                var k: usize = 0;
+                while (k < dim) : (k += 1) {
+                    dot += row[k] * w_row[k];
+                }
+                if (dot > best_score) {
+                    best_score = dot;
+                    best_idx = j;
+                }
+            }
+            result[i] = @intCast(best_idx);
+        }
+        return result;
     }
 
     pub fn paramCount(self: *const LearnedEmbedding) usize {

@@ -948,10 +948,10 @@ pub const RSFAccelerator = struct {
             }
 
             var gradient_tuple: ?*futhark.struct_futhark_opaque_tup3_grad_full = null;
-            const gradient_result = futhark.futhark_entry_batch_gradients_full(
+            const gradient_result = futhark.futhark_entry_batch_gradients_full_smr_logdet(
                 self.ctx.ctx,
                 &gradient_tuple,
-                layer_input_reconstructed,
+                rsf_output_reconstructed,
                 transformed_gradient,
                 layer.weights_s.arr,
                 layer.weights_t.arr,
@@ -1122,6 +1122,42 @@ pub const RSFAccelerator = struct {
         velocity.arr = new_v;
         _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old_w);
         _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old_v);
+    }
+    pub fn fusedBackwardSFDUpdate(
+        self: *Self,
+        weights: *FutharkArray2DF16,
+        velocity: *FutharkArray2DF16,
+        fisher: *FutharkArray2DF16,
+        gradients: ?*futhark.struct_futhark_f16_2d,
+        lr_bits: u16,
+        momentum_bits: u16,
+        eps_bits: u16,
+    ) AccelError!void {
+        if (weights.arr == null or velocity.arr == null or fisher.arr == null) return AccelError.NullPointer;
+        var out_tup: ?*futhark.struct_futhark_opaque_tup2_2d = null;
+        const rc_f = futhark.futhark_entry_sfd_update_mat(
+            self.ctx.ctx,
+            &out_tup,
+            weights.arr,
+            gradients,
+            lr_bits,
+            momentum_bits,
+            velocity.arr,
+        );
+        if (rc_f != 0 or out_tup == null) return AccelError.FutharkSFDUpdateFailed;
+        var new_w: ?*futhark.struct_futhark_f16_2d = null;
+        var new_v: ?*futhark.struct_futhark_f16_2d = null;
+        _ = futhark.futhark_project_opaque_tup2_arr2d_f16_arr2d_f16_0(self.ctx.ctx, &new_w, out_tup);
+        _ = futhark.futhark_project_opaque_tup2_arr2d_f16_arr2d_f16_1(self.ctx.ctx, &new_v, out_tup);
+        _ = futhark.futhark_free_opaque_tup2_arr2d_f16_arr2d_f16(self.ctx.ctx, out_tup);
+        if (new_w == null or new_v == null) return AccelError.FutharkSFDUpdateFailed;
+        const old_w = weights.arr;
+        const old_v = velocity.arr;
+        weights.arr = new_w;
+        velocity.arr = new_v;
+        _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old_w);
+        _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old_v);
+        _ = eps_bits;
     }
 
     pub fn scaleWeights(self: *Self, scale_factor: f16) AccelError!void {

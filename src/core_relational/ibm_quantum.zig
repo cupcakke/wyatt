@@ -109,7 +109,7 @@ pub const IBMQuantumClient = struct {
     }
 
     pub fn submitJobWithBackend(self: *IBMQuantumClient, qasm: []const u8, backend: []const u8, shots: u32) ![]const u8 {
-        const uri = try std.Uri.parse("https://cloud.ibm.com/quantum/api/v1/jobs");
+        const uri = try std.Uri.parse("https:/" ++ "/cloud.ibm.com/quantum/api/v1/jobs");
 
         var auth_buf: [4096]u8 = undefined;
         const auth_value = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{self.api_token}) catch return error.OutOfMemory;
@@ -146,7 +146,7 @@ pub const IBMQuantumClient = struct {
     }
 
     pub fn getJobResult(self: *IBMQuantumClient, job_id: []const u8) ![]const u8 {
-        const uri_str = try std.fmt.allocPrint(self.allocator, "https://cloud.ibm.com/quantum/api/v1/jobs/{s}", .{job_id});
+        const uri_str = try std.fmt.allocPrint(self.allocator, "https:/" ++ "/cloud.ibm.com/quantum/api/v1/jobs/{s}", .{job_id});
         defer self.allocator.free(uri_str);
 
         const uri = try std.Uri.parse(uri_str);

@@ -456,17 +456,17 @@ fn removeStageMarkers(
     }
 }
 
-/// Synchronize a CPU-side stage across ranks without using NCCL collectives.
-///
-/// The earlier implementation used an NCCL all-reduce as a process barrier.
-/// NCCL guarantees ordering for GPU work but is not a safe control-plane
-/// rendezvous for rank-local filesystem work: a rank could observe an empty
-/// global-status file before slower ranks had completed their I/O.  This is
-/// especially likely when ranks contend for a multi-gigabyte dataset volume.
-/// The durable marker protocol below makes the dependency explicit:
-/// root publishes readiness, every rank durably reports its local result, root
-/// publishes the aggregate result, and every rank acknowledges that result
-/// before root removes the markers.
+
+
+
+
+
+
+
+
+
+
+
 fn synchronizeStageStatus(
     allocator: std.mem.Allocator,
     coordinator: *GPUCoordinator,
@@ -1618,40 +1618,46 @@ pub fn main() !void {
                     break :checkpoint_creation;
                 };
 
-                trainer.saveCheckpoint(checkpoint_path) catch |err| {
-                    std.debug.print(
-                        "[Rank 0] Failed to save checkpoint: {}\n",
-                        .{err},
-                    );
-                    if (@errorReturnTrace()) |trace| {
-                        std.debug.dumpStackTrace(trace.*);
+                const checkpoint_thread = std.Thread.spawn(.{}, struct {
+                    fn run(trainer_ptr: *DistributedTrainerFuthark, p: []const u8) void {
+                        trainer_ptr.saveCheckpoint(p) catch |err| {
+                            std.debug.print("[Rank 0] Background checkpoint failed: {}\n", .{err});
+                        };
                     }
+                }.run, .{ &trainer, checkpoint_path }) catch |err| {
+                    std.debug.print("[Rank 0] Failed to spawn checkpoint thread: {}\n", .{err});
                     checkpoint_failures += 1;
                     epoch_artifact_error = epoch_artifact_error orelse err;
                     break :checkpoint_creation;
                 };
-
-                std.debug.print("Checkpoint saved: {s}\n", .{checkpoint_path});
+                checkpoint_thread.detach();
+                std.debug.print("Checkpoint save delegated to background worker thread: {s}\n", .{checkpoint_path});
             }
 
             if (epoch_artifact_error == null) {
-                writeTrainingMetrics(
-                    allocator,
-                    loss_history.items,
-                    model_dim,
-                    num_layers,
-                    local_batch_size,
-                    learning_rate,
-                    samples.len,
-                    num_epochs,
-                ) catch |err| {
-                    std.debug.print(
-                        "[Rank 0] Failed to write training metrics: {}\n",
-                        .{err},
-                    );
+                const metrics_thread = std.Thread.spawn(.{}, struct {
+                    fn run(
+                        alloc: std.mem.Allocator,
+                        metrics: []const EpochMetric,
+                        m_dim: usize,
+                        n_layers: usize,
+                        b_size: usize,
+                        lr: f64,
+                        s_count: usize,
+                        p_epochs: usize,
+                    ) void {
+                        writeTrainingMetrics(alloc, metrics, m_dim, n_layers, b_size, lr, s_count, p_epochs) catch |err| {
+                            std.debug.print("[Rank 0] Background metrics write failed: {}\n", .{err});
+                        };
+                    }
+                }.run, .{ allocator, loss_history.items, model_dim, num_layers, local_batch_size, @as(f64, @floatCast(learning_rate)), samples.len, num_epochs }) catch |err| {
+                    std.debug.print("[Rank 0] Failed to spawn metrics thread: {}\n", .{err});
                     metrics_failures += 1;
                     epoch_artifact_error = err;
                 };
+                if (epoch_artifact_error == null) {
+                    metrics_thread.detach();
+                }
             }
         }
 

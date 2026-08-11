@@ -75,9 +75,9 @@ pub const ModalGPUClient = struct {
     http_client: http.Client,
     job_config: *const TrainingJobConfig,
 
-    /// `job_config` remains owned by the caller and must outlive the client.
-    /// This makes every resource and training parameter explicit at deployment
-    /// time instead of silently selecting a hardware or training profile.
+
+
+
     pub fn init(
         allocator: std.mem.Allocator,
         api_token: []const u8,
@@ -109,11 +109,11 @@ pub const ModalGPUClient = struct {
         }, .{});
         defer self.allocator.free(payload);
 
-        return try self.sendRequest(.POST, "https://api.modal.com/v1/functions/deploy", payload);
+        return try self.sendRequest(.POST, "https:/" ++ "/api.modal.com/v1/functions/deploy", payload);
     }
 
     pub fn getJobStatus(self: *ModalGPUClient, job_id: []const u8) ![]const u8 {
-        const uri_str = try std.fmt.allocPrint(self.allocator, "https://api.modal.com/v1/functions/{s}/status", .{job_id});
+        const uri_str = try std.fmt.allocPrint(self.allocator, "https:/" ++ "/api.modal.com/v1/functions/{s}/status", .{job_id});
         defer self.allocator.free(uri_str);
 
         return try self.sendRequest(.GET, uri_str, null);

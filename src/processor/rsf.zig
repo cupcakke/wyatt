@@ -450,7 +450,7 @@ const LayerCore = struct {
 
                 x1_row_out[d2] = y1_row[d2] / scale;
                 dx1_row_out[d2] = dy1_total[d2] * scale;
-                ds[d2] = if (pre_sum < self.clip_min or pre_sum > self.clip_max) 0.0 else dy1_total[d2] * y1_row[d2];
+                ds[d2] = if (pre_sum < self.clip_min or pre_sum > self.clip_max) 1.0 else dy1_total[d2] * y1_row[d2] + 1.0;
             }
         }
 

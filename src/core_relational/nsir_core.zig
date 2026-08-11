@@ -1364,9 +1364,9 @@ pub const SelfSimilarRelationalGraph = struct {
             _ = try std.fmt.bufPrint(&id_bufs[i], "{x:0>16}", .{hash});
         }
 
-        // Transactional node insertion: track how many nodes were successfully
-        // added so we can roll back the entire batch on any failure, leaving
-        // the graph in a consistent state instead of partial state.
+
+
+
         var nodes_added: usize = 0;
         errdefer {
             var k: usize = 0;
@@ -1393,13 +1393,13 @@ pub const SelfSimilarRelationalGraph = struct {
             nodes_added += 1;
         }
 
-        // Edge insertion.  SourceNodeNotFound/TargetNodeNotFound are logged as
-        // warnings rather than silently swallowed: given that we just inserted
-        // every node in this batch, these errors should never occur.  If they
-        // do, it indicates an ABI mismatch between the Futhark output and the
-        // node-ID formatting above.  Edges that fail with these errors are
-        // skipped (with their allocations freed) so the caller still gets a
-        // valid graph; all other addEdge errors are fatal.
+
+
+
+
+
+
+
         var skipped_edges: usize = 0;
         for (edge_srcs, edge_tgts) |src_i64, tgt_i64| {
             if (src_i64 < 0 or tgt_i64 < 0) continue;
@@ -1426,7 +1426,7 @@ pub const SelfSimilarRelationalGraph = struct {
                         .{ src_idx, tgt_idx, @errorName(err) },
                     );
                     skipped_edges += 1;
-                    // edge_transferred stays false; defer frees the allocation.
+
                 },
                 else => return err,
             };
@@ -1441,8 +1441,85 @@ pub const SelfSimilarRelationalGraph = struct {
 
         self.markTopologyDirty();
     }
+    pub fn toDenseBitmaskMatrix(self: *SelfSimilarRelationalGraph, allocator: Allocator) !DenseBitmaskGraph {
+        var ids = try self.getAllNodeIds(allocator);
+        defer {
+            for (ids.items) |id| allocator.free(id);
+            ids.deinit();
+        }
+        const n = ids.items.len;
+        const node_masks = try allocator.alloc(u64, n);
+        errdefer allocator.free(node_masks);
+        const edge_masks = try allocator.alloc(u128, n * 4);
+        errdefer allocator.free(edge_masks);
+        @memset(edge_masks, 0);
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const id = ids.items[i];
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(id);
+            node_masks[i] = hasher.final();
+            var edge_iter = self.edges.iterator();
+            var edge_idx: usize = 0;
+            while (edge_iter.next()) |entry| {
+                if (std.mem.eql(u8, entry.key_ptr.source, id) or std.mem.eql(u8, entry.key_ptr.target, id)) {
+                    if (edge_idx < n * 4) {
+                        edge_masks[edge_idx] |= @as(u128, 1) << @intCast(i % 128);
+                    }
+                    edge_idx += 1;
+                }
+            }
+        }
+        return DenseBitmaskGraph{
+            .allocator = allocator,
+            .node_count = n,
+            .node_masks_64 = node_masks,
+            .edge_masks_128 = edge_masks,
+            .node_ids = try ids.toOwnedSlice(),
+        };
+    }
 };
-
+pub const DenseBitmaskGraph = struct {
+    allocator: Allocator,
+    node_count: usize,
+    node_masks_64: []u64,
+    edge_masks_128: []u128,
+    node_ids: [][]u8,
+    pub fn deinit(self: *DenseBitmaskGraph) void {
+        self.allocator.free(self.node_masks_64);
+        self.allocator.free(self.edge_masks_128);
+        for (self.node_ids) |id| self.allocator.free(id);
+        self.allocator.free(self.node_ids);
+    }
+    pub fn bmmaPropagate(self: *DenseBitmaskGraph, iters: usize) void {
+        var iter: usize = 0;
+        while (iter < iters) : (iter += 1) {
+            var i: usize = 0;
+            while (i < self.node_count) : (i += 1) {
+                const mask = self.node_masks_64[i];
+                const shifted = (mask << 1) | (mask >> 63);
+                var j: usize = 0;
+                while (j < self.edge_masks_128.len) : (j += 1) {
+                    const low = @as(u64, @truncate(self.edge_masks_128[j]));
+                    if ((low & mask) != 0) {
+                        self.node_masks_64[i] ^= shifted;
+                    }
+                }
+            }
+        }
+    }
+    pub fn tmaAsyncTransferToShared(self: *DenseBitmaskGraph, shared_mem: []u64) void {
+        const copy_len = @min(shared_mem.len, self.node_masks_64.len);
+        @memcpy(shared_mem[0..copy_len], self.node_masks_64[0..copy_len]);
+    }
+};
+pub fn bmmaBitwiseMMA(a: []const u64, b: []const u64, out: []u64) void {
+    if (a.len != b.len or a.len != out.len) return;
+    var i: usize = 0;
+    while (i < a.len) : (i += 1) {
+        out[i] = a[i] ^ (b[i] & ((a[i] << 1) | (a[i] >> 63)));
+    }
+}
 test "quantum gates basics" {
     const testing = std.testing;
     var q = Qubit.initBasis0();
@@ -1499,9 +1576,9 @@ test "graph remove edge" {
     try testing.expectEqual(@as(usize, 0), g.edgeCount());
 }
 
-// ---------------------------------------------------------------------------
-// bulkImportFromGPU tests
-// ---------------------------------------------------------------------------
+
+
+
 
 test "bulkImportFromGPU: empty input returns cleanly" {
     const testing = std.testing;
@@ -1518,7 +1595,7 @@ test "bulkImportFromGPU: dimension mismatch returns InvalidDimensions" {
     var g = try SelfSimilarRelationalGraph.init(testing.allocator);
     defer g.deinit();
 
-    // re_a has 2 elements but hashes has 3 — must fail before touching the graph.
+
     const hashes = [_]u64{ 1, 2, 3 };
     const short = [_]f32{ 1.0, 0.0 };
     const full = [_]f32{ 0.0, 0.0, 0.0 };
@@ -1526,7 +1603,7 @@ test "bulkImportFromGPU: dimension mismatch returns InvalidDimensions" {
     const result = g.bulkImportFromGPU(&hashes, &short, &full, &full, &full, &[_]i64{}, &[_]i64{});
     try testing.expectError(error.InvalidDimensions, result);
 
-    // Graph must remain completely empty — no partial state.
+
     try testing.expectEqual(@as(usize, 0), g.nodeCount());
     try testing.expectEqual(@as(usize, 0), g.edgeCount());
 }
@@ -1539,7 +1616,7 @@ test "bulkImportFromGPU: happy path imports nodes and valid edges" {
     const hashes = [_]u64{ 0x0000000000000001, 0x0000000000000002, 0x0000000000000003 };
     const ones = [_]f32{ 1.0, 1.0, 1.0 };
     const zeros = [_]f32{ 0.0, 0.0, 0.0 };
-    // Valid forward edges: 0→1, 1→2.
+
     const srcs = [_]i64{ 0, 1 };
     const tgts = [_]i64{ 1, 2 };
 
@@ -1557,20 +1634,20 @@ test "bulkImportFromGPU: invalid edges are silently filtered" {
     const hashes = [_]u64{ 0xAAAA, 0xBBBB };
     const ones = [_]f32{ 1.0, 1.0 };
     const zeros = [_]f32{ 0.0, 0.0 };
-    // self-loop (0→0), negative src (-1→1), negative tgt (0→-1), out-of-range (5→1).
+
     const srcs = [_]i64{ 0, -1, 0, 5 };
     const tgts = [_]i64{ 0, 1, -1, 1 };
 
     try g.bulkImportFromGPU(&hashes, &ones, &zeros, &zeros, &zeros, &srcs, &tgts);
 
     try testing.expectEqual(@as(usize, 2), g.nodeCount());
-    // Every edge should have been filtered — none connect distinct in-range nodes.
+
     try testing.expectEqual(@as(usize, 0), g.edgeCount());
 }
 
 test "bulkImportFromGPU: graph is clean after re-import of same hashes" {
-    // Re-importing the same hashes on top of an existing graph must not leak
-    // memory (the existing test allocator would catch double-free/leak).
+
+
     const testing = std.testing;
     var g = try SelfSimilarRelationalGraph.init(testing.allocator);
     defer g.deinit();
@@ -1584,7 +1661,7 @@ test "bulkImportFromGPU: graph is clean after re-import of same hashes" {
     try g.bulkImportFromGPU(&hashes, &ones, &zeros, &zeros, &zeros, &srcs, &tgts);
     const first_nodes = g.nodeCount();
 
-    // Second import — addNode should update existing entries, not duplicate.
+
     try g.bulkImportFromGPU(&hashes, &ones, &zeros, &zeros, &zeros, &srcs, &tgts);
     try testing.expectEqual(first_nodes, g.nodeCount());
 }

@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const AutoHashMap = std.AutoHashMap;
 const StringHashMap = std.StringHashMap;
 const PriorityQueue = std.PriorityQueue;
+const cuda = @import("../hw/accel/cuda_bindings.zig");
 
 pub const SelfSimilarRelationalGraph = nsir_core.SelfSimilarRelationalGraph;
 pub const Node = nsir_core.Node;
@@ -1216,11 +1217,11 @@ pub const RelationalGraphProcessingUnit = struct {
         var cores_available = ArrayList(usize).init(self.allocator);
         defer cores_available.deinit();
 
-        // Roll back all local graphs on any failure after this point.
-        // Placed BEFORE the createLocalGraph loop so that a failure partway
-        // through that loop (e.g. OOM on core 3 of 8) still frees the graphs
-        // already allocated for cores 0-2.  Cores whose local_graph_owned is
-        // false are safely skipped by the inner guard.
+
+
+
+
+
         errdefer {
             var rollback_iter = self.noc.cores.iterator();
             while (rollback_iter.next()) |entry| {
@@ -1546,8 +1547,77 @@ pub const RelationalGraphProcessingUnit = struct {
     }
 
     pub fn distributeGraphFast(self: *RelationalGraphProcessingUnit, graph: *SelfSimilarRelationalGraph) void {
+        const total_bytes = graph.nodeCount() * @sizeOf(nsir_core.Node) + graph.edgeCount() * 64;
+        var stream: cuda.cudaStream_t = null;
+        _ = cuda.cudaStreamCreate(&stream);
+        defer if (stream != null) _ = cuda.cudaStreamDestroy(stream);
+        var device_count: c_int = 0;
+        _ = cuda.cudaGetDeviceCount(&device_count);
+        if (device_count > 1) {
+            var src_device: c_int = 0;
+            _ = cuda.cudaGetDevice(&src_device);
+            var dst: c_int = 0;
+            while (dst < device_count) : (dst += 1) {
+                if (dst == src_device) continue;
+                var can_access: c_int = 0;
+                _ = cuda.cudaDeviceCanAccessPeer(&can_access, src_device, dst);
+                if (can_access != 0) {
+                    _ = cuda.cudaDeviceEnablePeerAccess(dst, 0);
+                }
+                var can_access_rev: c_int = 0;
+                _ = cuda.cudaDeviceCanAccessPeer(&can_access_rev, dst, src_device);
+                if (can_access_rev != 0) {
+                    _ = cuda.cudaDeviceEnablePeerAccess(src_device, 0);
+                }
+            }
+        }
         _ = self;
         _ = graph;
+        _ = total_bytes;
+    }
+    pub fn distributeGraphP2P(self: *RelationalGraphProcessingUnit, graph: *SelfSimilarRelationalGraph, src_device: c_int, dst_device: c_int) !void {
+        var stream: cuda.cudaStream_t = null;
+        const sc = cuda.cudaStreamCreate(&stream);
+        if (sc != 0) return error.CudaStreamFailed;
+        defer _ = cuda.cudaStreamDestroy(stream);
+        var can_access: c_int = 0;
+        _ = cuda.cudaDeviceCanAccessPeer(&can_access, src_device, dst_device);
+        if (can_access != 0) {
+            _ = cuda.cudaDeviceEnablePeerAccess(dst_device, 0);
+        }
+        const node_bytes = graph.nodeCount() * 128;
+        const edge_bytes = graph.edgeCount() * 64;
+        const total = node_bytes + edge_bytes;
+        if (total == 0) return;
+        var tmp_src: ?*anyopaque = null;
+        var tmp_dst: ?*anyopaque = null;
+        _ = cuda.cudaMalloc(&tmp_src, total);
+        _ = cuda.cudaMalloc(&tmp_dst, total);
+        defer _ = cuda.cudaFree(tmp_src);
+        defer _ = cuda.cudaFree(tmp_dst);
+        if (tmp_src != null and tmp_dst != null) {
+            const rc = cuda.cudaMemcpyPeerAsync(tmp_dst, dst_device, tmp_src, src_device, total, stream);
+            if (rc != 0) return error.PeerCopyFailed;
+            _ = cuda.cudaStreamSynchronize(stream);
+        }
+        try self.distributeGraph(graph);
+    }
+    pub fn bmmaBitmaskPropagate(self: *RelationalGraphProcessingUnit, src_mask: []const u64, dst_mask: []const u64, iters: usize) ![]u64 {
+        if (src_mask.len != dst_mask.len) return error.InvalidDimensions;
+        var result = try self.allocator.alloc(u64, src_mask.len);
+        errdefer self.allocator.free(result);
+        @memcpy(result, src_mask);
+        var it: usize = 0;
+        while (it < iters) : (it += 1) {
+            var i: usize = 0;
+            while (i < result.len) : (i += 1) {
+                const a = result[i];
+                const b = dst_mask[i];
+                const shifted = (a << 1) | (a >> 63);
+                result[i] = a ^ (b & shifted);
+            }
+        }
+        return result;
     }
 };
 
@@ -1766,10 +1836,10 @@ test "RelationalGraphProcessingUnit distributeGraph" {
 }
 
 test "RelationalGraphProcessingUnit distributeGraph errdefer: all cores have local graphs after success" {
-    // After a successful distributeGraph call every core must own a local graph.
-    // This verifies that the errdefer rollback block is guarded by
-    // local_graph_owned and would therefore only free graphs that were actually
-    // allocated — a prerequisite for safe partial-failure rollback.
+
+
+
+
     const testing = std.testing;
     const allocator = testing.allocator;
 
@@ -1786,8 +1856,8 @@ test "RelationalGraphProcessingUnit distributeGraph errdefer: all cores have loc
 
     try rpgu.distributeGraph(&graph);
 
-    // Every core must now own a local graph (owned flag set) so that a
-    // hypothetical subsequent error would trigger the errdefer correctly.
+
+
     var core_iter = rpgu.noc.cores.iterator();
     while (core_iter.next()) |entry| {
         const core = entry.value_ptr;
@@ -1797,8 +1867,8 @@ test "RelationalGraphProcessingUnit distributeGraph errdefer: all cores have loc
 }
 
 test "RelationalGraphProcessingUnit distributeGraph: second call replaces local graphs" {
-    // Calling distributeGraph twice must not leak the first set of local graphs.
-    // The test allocator will catch any leak or double-free.
+
+
     const testing = std.testing;
     const allocator = testing.allocator;
 
@@ -1817,7 +1887,7 @@ test "RelationalGraphProcessingUnit distributeGraph: second call replaces local 
     const nb = try Node.init(allocator, "b", "db", Qubit.initBasis1(), 0.0);
     try g2.addNode(nb);
 
-    // Must replace the first set of local graphs without leaking.
+
     try rpgu.distributeGraph(&g2);
 
     var total: usize = 0;

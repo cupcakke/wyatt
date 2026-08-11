@@ -19,38 +19,58 @@ pub const MC: usize = 256;
 pub const NR: usize = 8;
 pub const NR_AVX512: usize = 16;
 pub const MR: usize = 8;
-pub const huge_page_size: usize = 2 * 1024 * 1024;
-pub const hugePageSetupCommand = "echo 2000 > /proc/sys/vm/nr_hugepages";
+pub const huge_page_size_2mb: usize = 2 * 1024 * 1024;
+pub const huge_page_size_1gb: usize = 1024 * 1024 * 1024;
+pub const huge_page_size: usize = huge_page_size_2mb;
+pub const hugePageSetupCommand = "echo 2000 > /proc/sys/vm/nr_hugepages && echo 4 > /proc/sys/vm/nr_hugepages_1GB";
 pub const buildCommand = "zig build-exe -OReleaseFast -mcpu=native -fno-strip -femit-bin=gemm_bench src/gemm.zig";
-
 const max_worker_cores: usize = 1024;
 const map_private: u32 = 0x00000002;
 const map_anonymous: u32 = 0x00000020;
 const map_hugetlb: u32 = 0x00040000;
 const map_huge_2mb: u32 = 21 << 26;
-
+const map_huge_1gb: u32 = 30 << 26;
 var global_huge_attempts: usize = 0;
 var global_huge_successes: usize = 0;
 var global_huge_fallbacks: usize = 0;
-
+var global_huge_1gb_attempts: usize = 0;
+var global_huge_1gb_successes: usize = 0;
 pub const HugePageStats = struct {
     attempts: usize,
     successes: usize,
     fallbacks: usize,
+    attempts_1gb: usize,
+    successes_1gb: usize,
 };
-
 pub fn hugePageStats() HugePageStats {
     return .{
         .attempts = @atomicLoad(usize, &global_huge_attempts, .acquire),
         .successes = @atomicLoad(usize, &global_huge_successes, .acquire),
         .fallbacks = @atomicLoad(usize, &global_huge_fallbacks, .acquire),
+        .attempts_1gb = @atomicLoad(usize, &global_huge_1gb_attempts, .acquire),
+        .successes_1gb = @atomicLoad(usize, &global_huge_1gb_successes, .acquire),
     };
 }
-
 fn roundUpToHugePage(len: usize) !usize {
-    const sum = @addWithOverflow(len, huge_page_size - 1);
+    if (len >= huge_page_size_1gb) {
+        const sum = @addWithOverflow(len, huge_page_size_1gb - 1);
+        if (sum[1] != 0) return Error.Overflow;
+        return sum[0] & ~(huge_page_size_1gb - 1);
+    } else {
+        const sum = @addWithOverflow(len, huge_page_size_2mb - 1);
+        if (sum[1] != 0) return Error.Overflow;
+        return sum[0] & ~(huge_page_size_2mb - 1);
+    }
+}
+fn roundUpToHugePage2MB(len: usize) !usize {
+    const sum = @addWithOverflow(len, huge_page_size_2mb - 1);
     if (sum[1] != 0) return Error.Overflow;
-    return sum[0] & ~(huge_page_size - 1);
+    return sum[0] & ~(huge_page_size_2mb - 1);
+}
+fn roundUpToHugePage1GB(len: usize) !usize {
+    const sum = @addWithOverflow(len, huge_page_size_1gb - 1);
+    if (sum[1] != 0) return Error.Overflow;
+    return sum[0] & ~(huge_page_size_1gb - 1);
 }
 
 const HugeMapping = struct {
@@ -158,14 +178,14 @@ pub const HugePageAllocator = struct {
         return false;
     }
 
-    fn mapHuge(self: *HugePageAllocator, mapped_len: usize) ![*]u8 {
+    fn mapHuge2MB(self: *HugePageAllocator, mapped_len: usize) ![*]u8 {
         if (comptime builtin.os.tag != .linux) return error.UnsupportedOperatingSystem;
         const mapping = self.createMapping() catch return error.HugePageMetadataOutOfMemory;
         errdefer self.destroyMapping(mapping);
         _ = @atomicRmw(usize, &global_huge_attempts, .Add, 1, .monotonic);
         const flags: std.posix.MAP = @bitCast(map_private | map_anonymous | map_hugetlb | map_huge_2mb);
-        const mapped = try std.posix.mmap(null, mapped_len, std.posix.PROT.READ | std.posix.PROT.WRITE, flags, -1, 0);
-        if (!mem.isAligned(@intFromPtr(mapped.ptr), huge_page_size)) {
+        const mapped = std.posix.mmap(null, mapped_len, std.posix.PROT.READ | std.posix.PROT.WRITE, flags, -1, 0) catch return error.OutOfMemory;
+        if (!mem.isAligned(@intFromPtr(mapped.ptr), huge_page_size_2mb)) {
             std.posix.munmap(mapped);
             return error.HugePageAlignmentFailure;
         }
@@ -173,30 +193,75 @@ pub const HugePageAllocator = struct {
         _ = @atomicRmw(usize, &global_huge_successes, .Add, 1, .monotonic);
         return mapped.ptr;
     }
-
+    fn mapHuge1GB(self: *HugePageAllocator, mapped_len: usize) ![*]u8 {
+        if (comptime builtin.os.tag != .linux) return error.UnsupportedOperatingSystem;
+        const mapping = self.createMapping() catch return error.HugePageMetadataOutOfMemory;
+        errdefer self.destroyMapping(mapping);
+        _ = @atomicRmw(usize, &global_huge_1gb_attempts, .Add, 1, .monotonic);
+        _ = @atomicRmw(usize, &global_huge_attempts, .Add, 1, .monotonic);
+        const flags: std.posix.MAP = @bitCast(map_private | map_anonymous | map_hugetlb | map_huge_1gb);
+        const mapped = std.posix.mmap(null, mapped_len, std.posix.PROT.READ | std.posix.PROT.WRITE, flags, -1, 0) catch return error.OutOfMemory;
+        if (!mem.isAligned(@intFromPtr(mapped.ptr), huge_page_size_1gb)) {
+            std.posix.munmap(mapped);
+            return error.HugePageAlignmentFailure;
+        }
+        self.registerMapping(mapping, @intFromPtr(mapped.ptr), mapped.len);
+        _ = @atomicRmw(usize, &global_huge_1gb_successes, .Add, 1, .monotonic);
+        _ = @atomicRmw(usize, &global_huge_successes, .Add, 1, .monotonic);
+        return mapped.ptr;
+    }
+    fn mapHuge(self: *HugePageAllocator, mapped_len: usize) ![*]u8 {
+        if (mapped_len >= huge_page_size_1gb and mapped_len % huge_page_size_1gb == 0) {
+            return self.mapHuge1GB(mapped_len) catch |err| switch (err) {
+                error.OutOfMemory => try self.mapHuge2MB(mapped_len),
+                else => return err,
+            };
+        } else {
+            return self.mapHuge2MB(mapped_len);
+        }
+    }
     fn parentAlloc(self: *HugePageAllocator, len: usize, align_val: mem.Alignment, ret_addr: usize) ?[*]u8 {
         self.parent_mutex.lock();
         defer self.parent_mutex.unlock();
         return self.parent.rawAlloc(len, align_val, ret_addr);
     }
-
     fn parentResize(self: *HugePageAllocator, buffer: []u8, align_val: mem.Alignment, new_len: usize, ret_addr: usize) bool {
         self.parent_mutex.lock();
         defer self.parent_mutex.unlock();
         return self.parent.rawResize(buffer, align_val, new_len, ret_addr);
     }
-
     fn parentFree(self: *HugePageAllocator, buffer: []u8, align_val: mem.Alignment, ret_addr: usize) void {
         self.parent_mutex.lock();
         self.parent.rawFree(buffer, align_val, ret_addr);
         self.parent_mutex.unlock();
     }
-
     fn allocFn(context: *anyopaque, len: usize, align_val: mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *HugePageAllocator = @ptrCast(@alignCast(context));
-        if (len < huge_page_size) return self.parentAlloc(len, align_val, ret_addr);
-        if (len % huge_page_size != 0 or @intFromEnum(align_val) > 21) return null;
-        return self.mapHuge(len) catch |err| switch (err) {
+        if (len < huge_page_size_2mb) return self.parentAlloc(len, align_val, ret_addr);
+        if (len >= huge_page_size_1gb and len % huge_page_size_1gb == 0 and @intFromEnum(align_val) <= 30) {
+            const mapped = self.mapHuge1GB(len) catch |err| switch (err) {
+                error.OutOfMemory => blk: {
+                    _ = @atomicRmw(usize, &global_huge_fallbacks, .Add, 1, .monotonic);
+                    break :blk self.mapHuge2MB(len) catch |err2| switch (err2) {
+                        error.OutOfMemory => blk2: {
+                            _ = @atomicRmw(usize, &global_huge_fallbacks, .Add, 1, .monotonic);
+                            break :blk2 self.parentAlloc(len, align_val, ret_addr);
+                        },
+                        else => null,
+                    };
+                },
+                else => null,
+            };
+            if (mapped) |ptr| return ptr;
+            return self.parentAlloc(len, align_val, ret_addr);
+        }
+        if (len % huge_page_size_2mb != 0 or @intFromEnum(align_val) > 21) {
+            if (len >= huge_page_size_2mb) {
+                return self.parentAlloc(len, align_val, ret_addr);
+            }
+            return null;
+        }
+        return self.mapHuge2MB(len) catch |err| switch (err) {
             error.OutOfMemory => blk: {
                 _ = @atomicRmw(usize, &global_huge_fallbacks, .Add, 1, .monotonic);
                 break :blk self.parentAlloc(len, align_val, ret_addr);
@@ -204,11 +269,10 @@ pub const HugePageAllocator = struct {
             else => null,
         };
     }
-
     fn resizeFn(context: *anyopaque, buffer: []u8, align_val: mem.Alignment, new_len: usize, ret_addr: usize) bool {
         const self: *HugePageAllocator = @ptrCast(@alignCast(context));
         if (self.hasMapping(@intFromPtr(buffer.ptr))) return new_len == buffer.len;
-        if (new_len >= huge_page_size) return false;
+        if (new_len >= huge_page_size_2mb) return false;
         return self.parentResize(buffer, align_val, new_len, ret_addr);
     }
 

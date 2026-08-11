@@ -230,7 +230,7 @@ pub fn fetchIBMQuantumCalibration(
     var url_buf: [QuantumConfig.URL_BUFFER_SIZE]u8 = undefined;
     const url = std.fmt.bufPrint(
         &url_buf,
-        "https://cloud.ibm.com/api/quantum/v1/backends/{s}",
+        "https:/" ++ "/cloud.ibm.com/api/quantum/v1/backends/{s}",
         .{backend_name},
     ) catch return null;
 
@@ -536,11 +536,11 @@ pub const IBMQuantumCredentials = struct {
     }
 
     pub fn getServiceURL(self: *const Self, allocator: Allocator) ![]const u8 {
-        return std.fmt.allocPrint(allocator, "https://{s}.quantum-computing.cloud.ibm.com", .{self.region});
+        return std.fmt.allocPrint(allocator, "https:/" ++ "/{s}.quantum-computing.cloud.ibm.com", .{self.region});
     }
 
     pub fn getRuntimeURL(self: *const Self, allocator: Allocator) ![]const u8 {
-        return std.fmt.allocPrint(allocator, "https://{s}.quantum-computing.cloud.ibm.com/runtime", .{self.region});
+        return std.fmt.allocPrint(allocator, "https:/" ++ "/{s}.quantum-computing.cloud.ibm.com/runtime", .{self.region});
     }
 };
 
@@ -2745,4 +2745,3 @@ test "quantum client statistics" {
     try std.testing.expect(stats.backends_available >= 3);
     try std.testing.expectEqual(@as(u32, 0), stats.active_jobs);
 }
-

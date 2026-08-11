@@ -1815,32 +1815,20 @@ pub const BayesianOptimizer = struct {
 pub const GPUMetrics = struct {
     utilization_percent: f32,
     memory_used_gb: f32,
-    /// NVIDIA's standard management interface does not expose this counter on
-    /// every driver/GPU combination.  `null` means "not reported", never a
-    /// fabricated zero-percent measurement.
     tensor_core_util: ?f32,
-    /// NVLink utilization requires link-counter support from the active
-    /// driver.  `null` means that the driver did not provide a usable sample.
     nvlink_bandwidth_util: ?f32,
 };
-
 pub const B200Profiler = struct {
     allocator: Allocator,
     device_index: usize,
     last_sample: ?GPUMetrics = null,
     last_sample_ns: i128 = 0,
-
     pub fn init(allocator: Allocator) !B200Profiler {
         return B200Profiler{
             .allocator = allocator,
             .device_index = localDeviceIndex(),
         };
     }
-
-    /// Reads live utilization and memory values from NVIDIA's management
-    /// interface.  Tensor-core and NVLink counters are intentionally optional:
-    /// `nvidia-smi` does not publish those counters consistently across B200
-    /// driver versions, and reporting zero would be a false measurement.
     pub fn captureGPUMetrics(self: *B200Profiler) !GPUMetrics {
         const now_ns = std.time.nanoTimestamp();
         if (self.last_sample) |sample| {
@@ -2003,10 +1991,6 @@ pub const PerformanceMonitor = struct {
         try self.metrics.gradient_norms.append(grad_norm);
         try self.metrics.parameter_norms.append(param_norm);
         try self.metrics.step_times_ms.append(step_time_ms);
-
-        // Telemetry is best-effort: a CPU-only host or a restricted container
-        // has no NVIDIA management endpoint, but that must not fabricate zero
-        // GPU measurements or make optimizer updates fail.
         const gpu_metrics = self.profiler.captureGPUMetrics() catch return;
         try self.metrics.gpu_utilization.append(gpu_metrics.utilization_percent);
         try self.metrics.memory_usage_gb.append(gpu_metrics.memory_used_gb);
@@ -2432,16 +2416,13 @@ pub const SFD = struct {
     pub fn varianceReduction(self: *SFD, noise_grads: []const Tensor) !void {
         if (!self.initialized) return error.NotInitialized;
         if (noise_grads.len == 0) return error.EmptyGrads;
-
         const shape = self.fisher_diag.shape.dims;
         var mean_grad = try Tensor.zeros(self.allocator, shape);
         defer mean_grad.deinit();
         var second_moment = try Tensor.zeros(self.allocator, shape);
         defer second_moment.deinit();
-
         for (noise_grads) |ng| {
             const count = @min(mean_grad.data.len, ng.data.len);
-
             var j: usize = 0;
             while (j < count) : (j += 1) {
                 const g = ng.data[j];
@@ -2451,7 +2432,6 @@ pub const SFD = struct {
                 }
             }
         }
-
         const divisor = @as(f32, @floatFromInt(noise_grads.len));
         var i: usize = 0;
         while (i < mean_grad.data.len) : (i += 1) {
@@ -2459,6 +2439,58 @@ pub const SFD = struct {
             second_moment.data[i] /= divisor;
             const variance = @max(0.0, second_moment.data[i] - mean_grad.data[i] * mean_grad.data[i]);
             self.fisher_diag.data[i] = @max(1e-8, self.fisher_diag.data[i] - variance);
+        }
+    }
+    pub fn fusedPersistentUpdate(self: *SFD, gradients: *const Tensor, params: *Tensor, lr: f32) !void {
+        if (!self.initialized) return error.NotInitialized;
+        if (!std.math.isFinite(lr) or lr < 0.0) return error.InvalidLearningRate;
+        if (gradients.data.len != params.data.len) return error.ShapeMismatch;
+        if (gradients.data.len != self.param_size) return error.ShapeMismatch;
+        self.step_count +|= 1;
+        const step_f = @as(f32, @floatFromInt(self.step_count));
+        const warmup_f = @as(f32, @floatFromInt(self.warmup_steps));
+        const warmup_factor: f32 = if (self.step_count <= self.warmup_steps and self.warmup_steps > 0) step_f / warmup_f else 1.0;
+        const beta1_pow = std.math.pow(f32, self.beta1, step_f);
+        const beta2_pow = std.math.pow(f32, self.beta2, step_f);
+        const m_corr = 1.0 - beta1_pow;
+        const v_corr = 1.0 - beta2_pow;
+        var i: usize = 0;
+        while (i < self.param_size) : (i += 1) {
+            const g_raw = gradients.data[i];
+            if (!std.math.isFinite(g_raw)) continue;
+            const g_f32: f32 = g_raw;
+            const m_ptr = &self.momentum_buffer.data[i];
+            const v_ptr = &self.velocity_buffer.data[i];
+            const f_ptr = &self.fisher_diag.data[i];
+            const m_reg: f32 = self.beta1 * m_ptr.* + (1.0 - self.beta1) * g_f32;
+            const v_reg: f32 = self.beta2 * v_ptr.* + (1.0 - self.beta2) * g_f32 * g_f32;
+            const f_reg: f32 = if (self.use_external_fisher) f_ptr.* else self.beta2 * f_ptr.* + (1.0 - self.beta2) * g_f32 * g_f32;
+            m_ptr.* = m_reg;
+            v_ptr.* = v_reg;
+            f_ptr.* = @min(f_reg, self.fisher_max);
+            var m_hat = m_reg;
+            var v_hat = v_reg;
+            if (m_corr > 1e-10) m_hat = m_reg / m_corr;
+            if (v_corr > 1e-10) v_hat = v_reg / v_corr;
+            const sqrt_v = @sqrt(@max(0.0, v_hat));
+            const adaptive_lr = lr * warmup_factor / (sqrt_v + self.eps);
+            const sqrt_f = @sqrt(@max(0.0, f_ptr.*));
+            var upd = m_hat * adaptive_lr / (sqrt_f + self.eps);
+            upd = std.math.clamp(upd, -self.clip_threshold, self.clip_threshold);
+            if (std.math.isFinite(upd)) {
+                params.data[i] -= upd;
+            }
+        }
+    }
+    pub fn singleCoalescedWriteback(self: *SFD, params: *Tensor) !void {
+        if (!self.initialized) return error.NotInitialized;
+        if (params.data.len != self.param_size) return error.ShapeMismatch;
+        var i: usize = 0;
+        while (i < self.param_size) : (i += 1) {
+            const v = params.data[i];
+            if (!std.math.isFinite(v)) {
+                params.data[i] = 0.0;
+            }
         }
     }
 };

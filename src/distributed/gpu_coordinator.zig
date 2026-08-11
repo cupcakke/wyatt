@@ -116,10 +116,10 @@ pub const GPUCoordinator = struct {
 
         try checkCuda(nccl.cudaSetDevice(device_id), "cudaSetDevice", error.CudaSetDeviceFailed);
 
-        // Single-GPU mode: skip ncclCommInitRank entirely when world_size==1.
-        // ncclCommInitRank probes the network stack (InfiniBand, shared memory,
-        // etc.) even for a single rank, producing warnings and wasting ~0.5 s.
-        // For world_size>1 we still initialize NCCL normally.
+
+
+
+
         var nccl_comm_opt: ?*nccl.ncclComm = null;
         if (world_size > 1) {
             var nccl_comm_local: *nccl.ncclComm = undefined;
@@ -273,8 +273,8 @@ pub const GPUCoordinator = struct {
         if (count == 0) {
             return;
         }
-        // For world_size==1 the local value is already the global value.
-        // Copy send→recv in case the caller passed distinct buffers, then return.
+
+
         if (self.world_size == 1) {
             if (send_buf != recv_buf) {
                 const elem_bytes: usize = switch (dtype) {
@@ -310,9 +310,9 @@ pub const GPUCoordinator = struct {
         try self.doAllReduce(send_buf, recv_buf, count, .ncclFloat16, .ncclSum, "ncclAllReduceFloat16Sum");
     }
 
-    /// In-place average across ranks (NCCL ncclAvg op, available since 2.10).
-    /// The result on every rank equals (sum of inputs) / world_size, computed
-    /// without leaving the GPU.
+
+
+
     pub fn allReduceFloat16Avg(self: *GPUCoordinator, send_buf: *const anyopaque, recv_buf: *anyopaque, count: usize) !void {
         try self.doAllReduce(send_buf, recv_buf, count, .ncclFloat16, .ncclAvg, "ncclAllReduceFloat16Avg");
     }
@@ -347,7 +347,7 @@ pub const GPUCoordinator = struct {
         if (root > @as(usize, @intCast(std.math.maxInt(c_int)))) {
             return error.InvalidRootRank;
         }
-        // Single-rank broadcast: root is the only rank and already has the data.
+
         if (self.world_size == 1) {
             if (send_buf != recv_buf) {
                 const elem_bytes: usize = switch (dtype) {
@@ -392,7 +392,7 @@ pub const GPUCoordinator = struct {
         if (send_count == 0) {
             return;
         }
-        // Single-rank allGather: recv_buf == send_buf (same shard, no peers).
+
         if (self.world_size == 1) {
             if (send_buf != recv_buf) {
                 try checkCuda(
@@ -424,7 +424,7 @@ pub const GPUCoordinator = struct {
         if (recv_count == 0) {
             return;
         }
-        // Single-rank reduceScatter: output shard == full input (no peers to reduce).
+
         if (self.world_size == 1) {
             if (send_buf != recv_buf) {
                 try checkCuda(
@@ -466,8 +466,8 @@ pub const GPUCoordinator = struct {
     }
 
     pub fn barrier(self: *GPUCoordinator) !void {
-        // Single-GPU barrier: there is no other rank to synchronize with; a plain
-        // device synchronize is sufficient and avoids the uninitialized nccl_comm.
+
+
         if (self.world_size == 1) {
             try self.setDevice();
             try checkCuda(nccl.cudaDeviceSynchronize(), "cudaDeviceSynchronize(barrier-single)", error.CudaSynchronizeFailed);
@@ -491,4 +491,3 @@ pub const GPUCoordinator = struct {
         return self.rank == 0;
     }
 };
-

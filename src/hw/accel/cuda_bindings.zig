@@ -10,45 +10,36 @@ pub const cudaErrorInvalidDeviceFunction: cudaError_t = 8;
 pub const cudaErrorInvalidConfiguration: cudaError_t = 9;
 pub const cudaErrorInvalidDevice: cudaError_t = 10;
 pub const cudaErrorInvalidMemcpyDirection: cudaError_t = 21;
-
 pub const cudaHostAllocDefault: c_uint = 0;
 pub const cudaHostAllocPortable: c_uint = 1;
 pub const cudaHostAllocMapped: c_uint = 2;
 pub const cudaHostAllocWriteCombined: c_uint = 4;
-
 pub const cudaMemcpyHostToHost: c_uint = 0;
 pub const cudaMemcpyHostToDevice: c_uint = 1;
 pub const cudaMemcpyDeviceToHost: c_uint = 2;
 pub const cudaMemcpyDeviceToDevice: c_uint = 3;
 pub const cudaMemcpyDefault: c_uint = 4;
-
 pub const cudaStream_t = ?*anyopaque;
-
 pub const cublasHandle_t = ?*anyopaque;
 pub const cublasStatus_t = c_uint;
 pub const cublasStatus_t_success: cublasStatus_t = 0;
-
 pub const cublasOperation_t = c_uint;
 pub const CUBLAS_OP_N: cublasOperation_t = 0;
 pub const CUBLAS_OP_T: cublasOperation_t = 1;
 pub const CUBLAS_OP_C: cublasOperation_t = 2;
-
 pub const cudaDataType_t = c_uint;
 pub const CUDA_R_16F: cudaDataType_t = 2;
 pub const CUDA_R_32F: cudaDataType_t = 0;
 pub const CUDA_R_16BF: cudaDataType_t = 14;
-
 pub const cublasComputeType_t = c_uint;
 pub const CUBLAS_COMPUTE_16F: cublasComputeType_t = 0;
 pub const CUBLAS_COMPUTE_32F: cublasComputeType_t = 1;
 pub const CUBLAS_COMPUTE_32F_FAST_16F: cublasComputeType_t = 2;
 pub const CUBLAS_COMPUTE_32F_FAST_16BF: cublasComputeType_t = 3;
-
 pub const cublasGemmAlgo_t = c_int;
 pub const CUBLAS_GEMM_DEFAULT: cublasGemmAlgo_t = -1;
 pub const CUBLAS_GEMM_DEFAULT_TENSOR_OP: cublasGemmAlgo_t = 99;
 pub const CUBLAS_GEMM_DFALT_TENSOR_OP: cublasGemmAlgo_t = 99;
-
 pub const CudaError = error{
     InvalidValue,
     MemoryAllocation,
@@ -64,8 +55,9 @@ pub const CudaError = error{
     Unknown,
     CublasInitFailed,
     CublasMatmulFailed,
+    PeerAccessFailed,
+    PeerCopyFailed,
 };
-
 const RealApi = struct {
     pub extern "c" fn cudaHostAlloc(ptr: *?*anyopaque, size: usize, flags: c_uint) cudaError_t;
     pub extern "c" fn cudaFreeHost(ptr: ?*anyopaque) cudaError_t;
@@ -73,6 +65,11 @@ const RealApi = struct {
     pub extern "c" fn cudaFree(devPtr: ?*anyopaque) cudaError_t;
     pub extern "c" fn cudaMemcpy(dst: ?*anyopaque, src: ?*const anyopaque, count: usize, kind: c_uint) cudaError_t;
     pub extern "c" fn cudaMemcpyAsync(dst: ?*anyopaque, src: ?*const anyopaque, count: usize, kind: c_uint, stream: cudaStream_t) cudaError_t;
+    pub extern "c" fn cudaMemcpyPeer(dst: ?*anyopaque, dstDevice: c_int, src: ?*const anyopaque, srcDevice: c_int, count: usize) cudaError_t;
+    pub extern "c" fn cudaMemcpyPeerAsync(dst: ?*anyopaque, dstDevice: c_int, src: ?*const anyopaque, srcDevice: c_int, count: usize, stream: cudaStream_t) cudaError_t;
+    pub extern "c" fn cudaDeviceCanAccessPeer(canAccessPeer: *c_int, device: c_int, peerDevice: c_int) cudaError_t;
+    pub extern "c" fn cudaDeviceEnablePeerAccess(peerDevice: c_int, flags: c_uint) cudaError_t;
+    pub extern "c" fn cudaDeviceDisablePeerAccess(peerDevice: c_int) cudaError_t;
     pub extern "c" fn cudaMemset(devPtr: ?*anyopaque, value: c_int, count: usize) cudaError_t;
     pub extern "c" fn cudaDeviceSynchronize() cudaError_t;
     pub extern "c" fn cudaStreamSynchronize(stream: cudaStream_t) cudaError_t;
@@ -85,12 +82,10 @@ const RealApi = struct {
     pub extern "c" fn cudaGetDeviceCount(count: *c_int) cudaError_t;
     pub extern "c" fn cudaSetDevice(device: c_int) cudaError_t;
     pub extern "c" fn cudaGetDevice(device: *c_int) cudaError_t;
-
     pub extern "c" fn cublasCreate_v2(handle: *cublasHandle_t) cublasStatus_t;
     pub extern "c" fn cublasDestroy_v2(handle: cublasHandle_t) cublasStatus_t;
     pub extern "c" fn cublasSetStream_v2(handle: cublasHandle_t, stream: cudaStream_t) cublasStatus_t;
     pub extern "c" fn cublasGetStream_v2(handle: cublasHandle_t, stream: *cudaStream_t) cublasStatus_t;
-
     pub extern "c" fn cublasSgemm_v2(
         handle: cublasHandle_t,
         transa: cublasOperation_t,
@@ -102,7 +97,6 @@ const RealApi = struct {
         beta: *const f32,
         C: ?*f32, ldc: c_int,
     ) cublasStatus_t;
-
     pub extern "c" fn cublasGemmEx(
         handle: cublasHandle_t,
         transa: cublasOperation_t,
@@ -116,7 +110,6 @@ const RealApi = struct {
         computeType: cublasComputeType_t,
         algo: cublasGemmAlgo_t,
     ) cublasStatus_t;
-
     pub extern "c" fn cublasGemmStridedBatchedEx(
         handle: cublasHandle_t,
         transa: cublasOperation_t,
@@ -131,7 +124,6 @@ const RealApi = struct {
         computeType: cublasComputeType_t,
         algo: cublasGemmAlgo_t,
     ) cublasStatus_t;
-
     pub extern "c" fn cublasSgemv_v2(
         handle: cublasHandle_t,
         trans: cublasOperation_t,
@@ -142,19 +134,22 @@ const RealApi = struct {
         beta: *const f32,
         y: ?*f32, incy: c_int,
     ) cublasStatus_t;
-
     pub extern "c" fn cublasSnrm2_v2(handle: cublasHandle_t, n: c_int, x: ?*const f32, incx: c_int, result: *f32) cublasStatus_t;
     pub extern "c" fn cublasSscal_v2(handle: cublasHandle_t, n: c_int, alpha: *const f32, x: ?*f32, incx: c_int) cublasStatus_t;
     pub extern "c" fn cublasSdot_v2(handle: cublasHandle_t, n: c_int, x: ?*const f32, incx: c_int, y: ?*const f32, incy: c_int, result: *f32) cublasStatus_t;
     pub extern "c" fn cublasSaxpy_v2(handle: cublasHandle_t, n: c_int, alpha: *const f32, x: ?*const f32, incx: c_int, y: ?*f32, incy: c_int) cublasStatus_t;
 };
-
 pub const cudaHostAlloc = RealApi.cudaHostAlloc;
 pub const cudaFreeHost = RealApi.cudaFreeHost;
 pub const cudaMalloc = RealApi.cudaMalloc;
 pub const cudaFree = RealApi.cudaFree;
 pub const cudaMemcpy = RealApi.cudaMemcpy;
 pub const cudaMemcpyAsync = RealApi.cudaMemcpyAsync;
+pub const cudaMemcpyPeer = RealApi.cudaMemcpyPeer;
+pub const cudaMemcpyPeerAsync = RealApi.cudaMemcpyPeerAsync;
+pub const cudaDeviceCanAccessPeer = RealApi.cudaDeviceCanAccessPeer;
+pub const cudaDeviceEnablePeerAccess = RealApi.cudaDeviceEnablePeerAccess;
+pub const cudaDeviceDisablePeerAccess = RealApi.cudaDeviceDisablePeerAccess;
 pub const cudaMemset = RealApi.cudaMemset;
 pub const cudaDeviceSynchronize = RealApi.cudaDeviceSynchronize;
 pub const cudaStreamSynchronize = RealApi.cudaStreamSynchronize;
@@ -179,11 +174,27 @@ pub const cublasSnrm2_v2 = RealApi.cublasSnrm2_v2;
 pub const cublasSscal_v2 = RealApi.cublasSscal_v2;
 pub const cublasSdot_v2 = RealApi.cublasSdot_v2;
 pub const cublasSaxpy_v2 = RealApi.cublasSaxpy_v2;
-
 pub fn checkCuda(err: cudaError_t) CudaError!void {
     if (err != cudaSuccess) return CudaError.Unknown;
 }
-
 pub fn checkCublas(err: cublasStatus_t) CudaError!void {
     if (err != cublasStatus_t_success) return CudaError.CublasMatmulFailed;
+}
+pub fn nvlinkP2PCopy(
+    dst_ptr: ?*anyopaque,
+    dst_device: c_int,
+    src_ptr: ?*const anyopaque,
+    src_device: c_int,
+    bytes: usize,
+    stream: cudaStream_t,
+) CudaError!void {
+    var can_access: c_int = 0;
+    var result = cudaDeviceCanAccessPeer(&can_access, dst_device, src_device);
+    if (result != cudaSuccess) return CudaError.PeerAccessFailed;
+    if (can_access == 0) {
+        result = cudaDeviceCanAccessPeer(&can_access, src_device, dst_device);
+        if (result != cudaSuccess) return CudaError.PeerAccessFailed;
+    }
+    result = cudaMemcpyPeerAsync(dst_ptr, dst_device, src_ptr, src_device, bytes, stream);
+    if (result != cudaSuccess) return CudaError.PeerCopyFailed;
 }

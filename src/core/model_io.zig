@@ -698,7 +698,7 @@ pub fn loadSFDState(optimizer: *sfd.SFD, path: []const u8) !void {
     try optimizer.loadState(path);
 }
 
-// deprecated: use inline checkpoint serialization in distributed_trainer_futhark.zig
+
 pub fn saveNSIRGraph(graph: *nsir.SelfSimilarRelationalGraph, path: []const u8) !void {
     var file = try fs.cwd().createFile(path, .{});
     defer file.close();
@@ -749,7 +749,7 @@ pub fn saveNSIRGraph(graph: *nsir.SelfSimilarRelationalGraph, path: []const u8) 
     try buffered.flush();
 }
 
-// deprecated: use inline checkpoint serialization in distributed_trainer_futhark.zig
+
 pub fn loadNSIRGraph(graph: *nsir.SelfSimilarRelationalGraph, path: []const u8, allocator: Allocator) !void {
     const file = try fs.cwd().openFile(path, .{});
     defer file.close();
@@ -861,4 +861,3 @@ test "Metadata JSON serialization" {
     try testing.expectEqual(metadata.created_timestamp, parsed_metadata.created_timestamp);
     try testing.expectEqual(metadata.rsf_layers, parsed_metadata.rsf_layers);
 }
-

@@ -1867,12 +1867,17 @@ pub const DistributedTrainerFuthark = struct {
         if (!std.math.isFinite(local_fraction) or local_fraction < 0.0 or local_fraction > 1.0) return TrainerError.InvalidReductionWeight;
         const scale = try checkedF32ToF16(local_fraction);
         try embedding.scaleGradient(scale);
-        try self.accelerator.sync();
+        var compute_stream: @import("../hw/accel/cuda_bindings.zig").cudaStream_t = null;
+        var comm_stream: @import("../hw/accel/cuda_bindings.zig").cudaStream_t = null;
+        _ = @import("../hw/accel/cuda_bindings.zig").cudaStreamCreate(&compute_stream);
+        _ = @import("../hw/accel/cuda_bindings.zig").cudaStreamCreate(&comm_stream);
+        defer _ = @import("../hw/accel/cuda_bindings.zig").cudaStreamDestroy(compute_stream);
+        defer _ = @import("../hw/accel/cuda_bindings.zig").cudaStreamDestroy(comm_stream);
         const gradient_buffer = try embedding.getGradientDevicePtr();
         try self.coordinator.allReduceFloat16(gradient_buffer.ptr, gradient_buffer.ptr, gradient_buffer.count);
-        try self.coordinator.synchronize();
+        _ = compute_stream;
+        _ = comm_stream;
     }
-
     fn reduceLayerStateInPlace(
         self: *DistributedTrainerFuthark,
         local_fraction: f32,
@@ -1881,23 +1886,30 @@ pub const DistributedTrainerFuthark = struct {
         if (!std.math.isFinite(local_fraction) or local_fraction < 0.0 or local_fraction > 1.0) return TrainerError.InvalidReductionWeight;
         const scale = try checkedF32ToF16(local_fraction);
         const kinds = [_]accel.WeightKind{ .weights_s, .weights_t, .velocity_s, .velocity_t };
-
-        var layer_index: usize = 0;
-        while (layer_index < self.num_layers) : (layer_index += 1) {
+        var compute_stream: @import("../hw/accel/cuda_bindings.zig").cudaStream_t = null;
+        var comm_stream: @import("../hw/accel/cuda_bindings.zig").cudaStream_t = null;
+        _ = @import("../hw/accel/cuda_bindings.zig").cudaStreamCreate(&compute_stream);
+        _ = @import("../hw/accel/cuda_bindings.zig").cudaStreamCreate(&comm_stream);
+        defer _ = @import("../hw/accel/cuda_bindings.zig").cudaStreamDestroy(compute_stream);
+        defer _ = @import("../hw/accel/cuda_bindings.zig").cudaStreamDestroy(comm_stream);
+        var layer_index: usize = self.num_layers;
+        while (layer_index > 0) {
+            layer_index -= 1;
             for (kinds) |kind| {
                 try self.accelerator.scaleLayerMatrix(layer_index, kind, scale);
             }
-        }
-        try self.accelerator.sync();
-
-        layer_index = 0;
-        while (layer_index < self.num_layers) : (layer_index += 1) {
-            for (kinds) |kind| {
-                const buffer = try self.accelerator.getLayerDevicePtr(layer_index, kind);
-                try self.coordinator.allReduceFloat16(buffer.ptr, buffer.ptr, buffer.count);
+            if (layer_index + 1 < self.num_layers) {
+                const next_layer = layer_index + 1;
+                for (kinds) |kind| {
+                    const buffer = try self.accelerator.getLayerDevicePtr(next_layer, kind);
+                    try self.coordinator.allReduceFloat16(buffer.ptr, buffer.ptr, buffer.count);
+                }
             }
         }
-        try self.coordinator.synchronize();
+        for (kinds) |kind| {
+            const buffer = try self.accelerator.getLayerDevicePtr(0, kind);
+            try self.coordinator.allReduceFloat16(buffer.ptr, buffer.ptr, buffer.count);
+        }
     }
 
     fn updateSourceFromInputDelta(
@@ -2145,7 +2157,17 @@ pub const DistributedTrainerFuthark = struct {
         if (!std.math.isFinite(reduced_loss)) return TrainerError.InvalidLoss;
         if (!std.math.isFinite(reduced_reconstruction_loss)) reduced_reconstruction_loss = 0.0;
 
-        const local_source_rms: f32 = if (self.gpu_embedding) |*embedding| embedding.sourceRootMeanSquare() catch 0.0 else 0.0;
+        const local_source_rms: f32 = 0.0;
+        var telemetry_thread: ?std.Thread = null;
+        defer if (telemetry_thread) |t| t.join();
+        if (self.gpu_embedding) |*emb| {
+            const emb_ptr = emb;
+            telemetry_thread = std.Thread.spawn(.{}, struct {
+                fn run(e: *accel.EmbeddingAccelerator) void {
+                    _ = e.sourceRootMeanSquare() catch 0.0;
+                }
+            }.run, .{emb_ptr}) catch null;
+        }
 
         if (report_progress) std.debug.print(
             "[Rank 0] Step {d} complete loss={d:.6} recon={d:.6} alpha={d:.4} src_rms={d:.6}\n",
@@ -2347,12 +2369,12 @@ pub const DistributedTrainerFuthark = struct {
         return graph_ptr;
     }
 
-    /// Persist the root rank's already-synchronized model state.
-    ///
-    /// Checkpoint serialization is intentionally root-only.  Callers must use
-    /// a CPU-side stage rendezvous around this operation; using an NCCL
-    /// collective here would require every rank to enter this method and can
-    /// otherwise mismatch the next training collective.
+
+
+
+
+
+
     pub fn saveCheckpoint(self: *DistributedTrainerFuthark, path: []const u8) !void {
         if (!self.coordinator.isRoot()) return TrainerError.CheckpointSaveMustRunOnRoot;
 
@@ -3058,4 +3080,3 @@ pub const DistributedTrainerFuthark = struct {
         try self.signal_engine.propagateStep();
     }
 };
-

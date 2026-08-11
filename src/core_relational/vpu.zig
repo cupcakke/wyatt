@@ -1813,6 +1813,40 @@ pub const VPU = struct {
             self.statistics.memory_freed += ptr.len;
         }
     }
+    pub fn tmaAsyncTransferBitmask(self: *Self, src: []const u64, shared_mem: []u64) void {
+        const len = @min(src.len, shared_mem.len);
+        var i: usize = 0;
+        while (i < len) : (i += 1) {
+            shared_mem[i] = src[i];
+        }
+        self.cycle_count += 1;
+        self.statistics.operations_completed += 1;
+    }
+    pub fn bmmaBitmaskMMA(self: *Self, a: []const u64, b: []const u64, out: []u64) void {
+        if (a.len != b.len or a.len != out.len) return;
+        var i: usize = 0;
+        while (i < a.len) : (i += 1) {
+            const av = a[i];
+            const bv = b[i];
+            const prod = av & bv;
+            const shifted = (prod << 1) | (prod >> 63);
+            out[i] = prod ^ shifted ^ (av & ~bv);
+        }
+        self.cycle_count += 1;
+        self.statistics.simd_instructions_used += a.len;
+    }
+    pub fn relationalSignalPropagationBitwise(self: *Self, masks: []u64, iters: usize) void {
+        var iter: usize = 0;
+        while (iter < iters) : (iter += 1) {
+            var i: usize = 0;
+            while (i < masks.len) : (i += 1) {
+                const prev = if (i > 0) masks[i - 1] else 0;
+                const next = if (i + 1 < masks.len) masks[i + 1] else 0;
+                masks[i] = masks[i] ^ (prev & next) ^ ((masks[i] << 1) | (masks[i] >> 63));
+            }
+        }
+        self.cycle_count += iters;
+    }
 };
 
 pub const LNSValue = struct {
