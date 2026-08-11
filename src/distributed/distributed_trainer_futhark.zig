@@ -2591,13 +2591,53 @@ pub const DistributedTrainerFuthark = struct {
         return graph_ptr;
     }
 
-    pub fn saveCheckpoint(self: *DistributedTrainerFuthark, path: []const u8) !void {
+    pub const CheckpointSnapshot = struct {
+        allocator: std.mem.Allocator,
+        checkpoint_version: u32,
+        global_step: u64,
+        model_dim: usize,
+        num_layers: usize,
+        vocab_size: usize,
+        local_batch_size: usize,
+        learning_rate: f32,
+        momentum: f32,
+        clip_min_f32: f32,
+        clip_max_f32: f32,
+        layers: []LayerSnapshot,
+        embedding_vocab: usize,
+        embedding_dim: usize,
+        embedding_weights: []f16,
+        target_vocab: usize,
+        target_dim: usize,
+        target_weights: []f16,
+        knowledge_graph_nonce: [32]u8,
+        training_graph_bytes: []u8,
+        knowledge_graph_bytes: []u8,
+        tokenizer_data: []u8,
+
+        pub fn deinit(self: *CheckpointSnapshot) void {
+            for (self.layers) |layer| {
+                if (layer.weights_s.len > 0) self.allocator.free(layer.weights_s);
+                if (layer.weights_t.len > 0) self.allocator.free(layer.weights_t);
+                if (layer.velocity_s.len > 0) self.allocator.free(layer.velocity_s);
+                if (layer.velocity_t.len > 0) self.allocator.free(layer.velocity_t);
+            }
+            self.allocator.free(self.layers);
+            if (self.embedding_weights.len > 0) self.allocator.free(self.embedding_weights);
+            if (self.target_weights.len > 0) self.allocator.free(self.target_weights);
+            self.allocator.free(self.training_graph_bytes);
+            self.allocator.free(self.knowledge_graph_bytes);
+            if (self.tokenizer_data.len > 0) self.allocator.free(self.tokenizer_data);
+        }
+    };
+
+    pub fn captureCheckpointSnapshot(self: *DistributedTrainerFuthark) !*CheckpointSnapshot {
         if (!self.coordinator.isRoot()) return TrainerError.CheckpointSaveMustRunOnRoot;
 
         try self.waitCommIdleAbsorb();
         try self.accelerator.sync();
 
-        const tokenizer_tmp = try self.makeTemporaryPath(path, "tokenizer");
+        const tokenizer_tmp = try self.makeTmpFilePath("tokenizer");
         defer self.allocator.free(tokenizer_tmp);
         var tokenizer_tmp_committed = false;
         defer if (!tokenizer_tmp_committed) deletePath(tokenizer_tmp);
@@ -2605,10 +2645,122 @@ pub const DistributedTrainerFuthark = struct {
         try self.tokenizer.saveVocab(tokenizer_tmp);
 
         const tokenizer_data = try self.readWholeFile(tokenizer_tmp, self.config.max_tokenizer_file_size);
-        defer self.allocator.free(tokenizer_data);
+        errdefer self.allocator.free(tokenizer_data);
+        tokenizer_tmp_committed = true;
+        deletePath(tokenizer_tmp);
 
-        const checkpoint_tmp = try self.makeTemporaryPath(path, "checkpoint");
-        defer self.allocator.free(checkpoint_tmp);
+        const layer_snapshots = try self.captureLayerSnapshots();
+        errdefer self.freeLayerSnapshots(layer_snapshots);
+
+        const clip_min_f32: f32 = @floatCast(self.accelerator.clip_min);
+        const clip_max_f32: f32 = @floatCast(self.accelerator.clip_max);
+        if (!std.math.isFinite(clip_min_f32) or !std.math.isFinite(clip_max_f32) or !(clip_min_f32 < clip_max_f32)) return TrainerError.InvalidClipRange;
+
+        var embedding_vocab: usize = 0;
+        var embedding_dim: usize = 0;
+        var embedding_weights: []f16 = &.{};
+        errdefer if (embedding_weights.len > 0) self.allocator.free(embedding_weights);
+        if (self.gpu_embedding) |*emb| {
+            embedding_vocab = emb.vocab_size;
+            embedding_dim = emb.dim;
+            const total_elements = emb.vocab_size * emb.dim;
+            const weight_f16_save = try self.allocator.alloc(f16, total_elements);
+            {
+                self.accelerator.ctx.mutex.lock();
+                const values_rc = futhark.futhark_values_f16_2d(self.accelerator.ctx.ctx, emb.weight.arr, @ptrCast(weight_f16_save.ptr));
+                self.accelerator.ctx.mutex.unlock();
+                if (values_rc != 0) {
+                    self.allocator.free(weight_f16_save);
+                    return TrainerError.CheckpointSaveFailed;
+                }
+            }
+            try self.accelerator.ctx.syncLocked();
+            embedding_weights = weight_f16_save;
+            for (weight_f16_save) |w| {
+                if (!std.math.isFinite(@as(f32, @floatCast(w)))) return TrainerError.InvalidWeightValue;
+            }
+        }
+
+        var target_vocab: usize = 0;
+        var target_dim: usize = 0;
+        var target_weights: []f16 = &.{};
+        errdefer if (target_weights.len > 0) self.allocator.free(target_weights);
+        if (self.target_source) |*frozen_source| {
+            target_vocab = frozen_source.vocab_size;
+            target_dim = frozen_source.dim;
+            const frozen_total = frozen_source.vocab_size * frozen_source.dim;
+            const frozen_flat = try self.allocator.alloc(f16, frozen_total);
+            {
+                self.accelerator.ctx.mutex.lock();
+                const values_rc = futhark.futhark_values_f16_2d(self.accelerator.ctx.ctx, frozen_source.weight.arr, @ptrCast(frozen_flat.ptr));
+                self.accelerator.ctx.mutex.unlock();
+                if (values_rc != 0) {
+                    self.allocator.free(frozen_flat);
+                    return TrainerError.CheckpointSaveFailed;
+                }
+            }
+            try self.accelerator.ctx.syncLocked();
+            target_weights = frozen_flat;
+            for (frozen_flat) |value| {
+                if (!std.math.isFinite(@as(f32, @floatCast(value)))) return TrainerError.InvalidEmbeddingWeight;
+            }
+        }
+
+        var training_graph_buffer = std.ArrayList(u8).init(self.allocator);
+        errdefer training_graph_buffer.deinit();
+        try writeNsirGraph(training_graph_buffer.writer(), self.nsir_graph, self.config);
+        const training_graph_bytes = try training_graph_buffer.toOwnedSlice();
+        errdefer self.allocator.free(training_graph_bytes);
+
+        var knowledge_graph_buffer = std.ArrayList(u8).init(self.allocator);
+        errdefer knowledge_graph_buffer.deinit();
+        try writeNsirGraph(knowledge_graph_buffer.writer(), self.knowledge_nsir_graph, self.config);
+        const knowledge_graph_bytes = try knowledge_graph_buffer.toOwnedSlice();
+        errdefer self.allocator.free(knowledge_graph_bytes);
+
+        const snapshot = try self.allocator.create(CheckpointSnapshot);
+        errdefer self.allocator.destroy(snapshot);
+        snapshot.* = CheckpointSnapshot{
+            .allocator = self.allocator,
+            .checkpoint_version = self.config.checkpoint_version,
+            .global_step = self.global_step,
+            .model_dim = self.model_dim,
+            .num_layers = self.num_layers,
+            .vocab_size = self.vocab_size,
+            .local_batch_size = self.local_batch_size,
+            .learning_rate = self.learning_rate,
+            .momentum = self.momentum,
+            .clip_min_f32 = clip_min_f32,
+            .clip_max_f32 = clip_max_f32,
+            .layers = layer_snapshots,
+            .embedding_vocab = embedding_vocab,
+            .embedding_dim = embedding_dim,
+            .embedding_weights = embedding_weights,
+            .target_vocab = target_vocab,
+            .target_dim = target_dim,
+            .target_weights = target_weights,
+            .knowledge_graph_nonce = self.knowledge_graph_nonce,
+            .training_graph_bytes = training_graph_bytes,
+            .knowledge_graph_bytes = knowledge_graph_bytes,
+            .tokenizer_data = tokenizer_data,
+        };
+        return snapshot;
+    }
+
+    pub fn saveCheckpoint(self: *DistributedTrainerFuthark, path: []const u8) !void {
+        const snapshot = try self.captureCheckpointSnapshot();
+        defer {
+            snapshot.deinit();
+            self.allocator.destroy(snapshot);
+        }
+        try writeCheckpointSnapshotFile(snapshot, path);
+        std.debug.print("Checkpoint saved to {s} at step {d}\n", .{ path, snapshot.global_step });
+    }
+
+    pub fn writeCheckpointSnapshotFile(snapshot: *const CheckpointSnapshot, path: []const u8) !void {
+        const timestamp = std.time.nanoTimestamp();
+        const checkpoint_tmp = try std.fmt.allocPrint(snapshot.allocator, "{s}.checkpoint.{d}.tmp", .{ path, timestamp });
+        defer snapshot.allocator.free(checkpoint_tmp);
         var checkpoint_committed = false;
         defer if (!checkpoint_committed) deletePath(checkpoint_tmp);
 
@@ -2626,101 +2778,75 @@ pub const DistributedTrainerFuthark = struct {
             const writer = crc_writer.writer();
 
             try writer.writeAll(CHECKPOINT_MAGIC[0..]);
-            try writer.writeInt(u32, self.config.checkpoint_version, .little);
-            try writer.writeInt(u64, self.global_step, .little);
-            try writer.writeInt(u64, @as(u64, @intCast(self.model_dim)), .little);
-            try writer.writeInt(u64, @as(u64, @intCast(self.num_layers)), .little);
-            try writer.writeInt(u64, @as(u64, @intCast(self.vocab_size)), .little);
-            try writer.writeInt(u64, @as(u64, @intCast(self.local_batch_size)), .little);
-            try writeF32(writer, self.learning_rate);
-            try writeF32(writer, self.momentum);
+            try writer.writeInt(u32, snapshot.checkpoint_version, .little);
+            try writer.writeInt(u64, snapshot.global_step, .little);
+            try writer.writeInt(u64, @as(u64, @intCast(snapshot.model_dim)), .little);
+            try writer.writeInt(u64, @as(u64, @intCast(snapshot.num_layers)), .little);
+            try writer.writeInt(u64, @as(u64, @intCast(snapshot.vocab_size)), .little);
+            try writer.writeInt(u64, @as(u64, @intCast(snapshot.local_batch_size)), .little);
+            try writeF32(writer, snapshot.learning_rate);
+            try writeF32(writer, snapshot.momentum);
 
-            const clip_min_f32: f32 = @floatCast(self.accelerator.clip_min);
-            const clip_max_f32: f32 = @floatCast(self.accelerator.clip_max);
-            if (!std.math.isFinite(clip_min_f32) or !std.math.isFinite(clip_max_f32) or !(clip_min_f32 < clip_max_f32)) return TrainerError.InvalidClipRange;
+            for (snapshot.layers) |layer| {
+                for (layer.weights_s) |w| if (!std.math.isFinite(@as(f32, @floatCast(w)))) return TrainerError.InvalidWeightValue;
+                try writer.writeInt(u64, @as(u64, layer.weights_s.len), .little);
+                for (layer.weights_s) |w| try writeF32(writer, @floatCast(w));
 
-            var li_save: usize = 0;
-            while (li_save < self.num_layers) : (li_save += 1) {
-                const ws = try self.readLayerMatrix(li_save, .weights_s);
-                defer self.allocator.free(ws);
-                for (ws) |w| if (!std.math.isFinite(@as(f32, @floatCast(w)))) return TrainerError.InvalidWeightValue;
-                try writer.writeInt(u64, @as(u64, ws.len), .little);
-                for (ws) |w| try writeF32(writer, @floatCast(w));
+                for (layer.weights_t) |w| if (!std.math.isFinite(@as(f32, @floatCast(w)))) return TrainerError.InvalidWeightValue;
+                try writer.writeInt(u64, @as(u64, layer.weights_t.len), .little);
+                for (layer.weights_t) |w| try writeF32(writer, @floatCast(w));
 
-                const wt = try self.readLayerMatrix(li_save, .weights_t);
-                defer self.allocator.free(wt);
-                for (wt) |w| if (!std.math.isFinite(@as(f32, @floatCast(w)))) return TrainerError.InvalidWeightValue;
-                try writer.writeInt(u64, @as(u64, wt.len), .little);
-                for (wt) |w| try writeF32(writer, @floatCast(w));
+                for (layer.velocity_s) |v| if (!std.math.isFinite(@as(f32, @floatCast(v)))) return TrainerError.InvalidWeightValue;
+                try writer.writeInt(u64, @as(u64, layer.velocity_s.len), .little);
+                for (layer.velocity_s) |v| try writeF32(writer, @floatCast(v));
 
-                const vs = try self.readLayerMatrix(li_save, .velocity_s);
-                defer self.allocator.free(vs);
-                for (vs) |v| if (!std.math.isFinite(@as(f32, @floatCast(v)))) return TrainerError.InvalidWeightValue;
-                try writer.writeInt(u64, @as(u64, vs.len), .little);
-                for (vs) |v| try writeF32(writer, @floatCast(v));
-
-                const vt = try self.readLayerMatrix(li_save, .velocity_t);
-                defer self.allocator.free(vt);
-                for (vt) |v| if (!std.math.isFinite(@as(f32, @floatCast(v)))) return TrainerError.InvalidWeightValue;
-                try writer.writeInt(u64, @as(u64, vt.len), .little);
-                for (vt) |v| try writeF32(writer, @floatCast(v));
+                for (layer.velocity_t) |v| if (!std.math.isFinite(@as(f32, @floatCast(v)))) return TrainerError.InvalidWeightValue;
+                try writer.writeInt(u64, @as(u64, layer.velocity_t.len), .little);
+                for (layer.velocity_t) |v| try writeF32(writer, @floatCast(v));
             }
 
-            try writeF32(writer, clip_min_f32);
-            try writeF32(writer, clip_max_f32);
+            try writeF32(writer, snapshot.clip_min_f32);
+            try writeF32(writer, snapshot.clip_max_f32);
 
-            if (self.gpu_embedding) |*emb| {
+            if (snapshot.embedding_weights.len > 0) {
                 try writer.writeByte(1);
-                try writer.writeInt(u64, @as(u64, emb.vocab_size), .little);
-                try writer.writeInt(u64, @as(u64, emb.dim), .little);
-                const total_elements = emb.vocab_size * emb.dim;
-                const weight_f16_save = try self.allocator.alloc(f16, total_elements);
-                defer self.allocator.free(weight_f16_save);
-                if (futhark.futhark_values_f16_2d(self.accelerator.ctx.ctx, emb.weight.arr, @ptrCast(weight_f16_save.ptr)) != 0) return TrainerError.CheckpointSaveFailed;
-                try self.accelerator.sync();
-                try writer.writeInt(u64, @as(u64, total_elements), .little);
-                for (weight_f16_save) |w| {
+                try writer.writeInt(u64, @as(u64, snapshot.embedding_vocab), .little);
+                try writer.writeInt(u64, @as(u64, snapshot.embedding_dim), .little);
+                try writer.writeInt(u64, @as(u64, snapshot.embedding_weights.len), .little);
+                for (snapshot.embedding_weights) |w| {
                     const wf32: f32 = @floatCast(w);
                     if (!std.math.isFinite(wf32)) return TrainerError.InvalidEmbeddingWeight;
-                    _ = try checkedF32ToF16(wf32);
                     try writeF32(writer, wf32);
                 }
-                try writer.writeInt(u64, @as(u64, total_elements), .little);
+                try writer.writeInt(u64, @as(u64, snapshot.embedding_weights.len), .little);
                 var zi: usize = 0;
-                while (zi < total_elements) : (zi += 1) {
+                while (zi < snapshot.embedding_weights.len) : (zi += 1) {
                     try writeF32(writer, 0.0);
                 }
             } else {
                 try writer.writeByte(0);
             }
 
-            if (self.target_source) |*frozen_source| {
+            if (snapshot.target_weights.len > 0) {
                 try writer.writeByte(1);
-                try writer.writeInt(u64, @as(u64, frozen_source.vocab_size), .little);
-                try writer.writeInt(u64, @as(u64, frozen_source.dim), .little);
-                const frozen_total = frozen_source.vocab_size * frozen_source.dim;
-                const frozen_flat = try self.allocator.alloc(f16, frozen_total);
-                defer self.allocator.free(frozen_flat);
-                if (futhark.futhark_values_f16_2d(self.accelerator.ctx.ctx, frozen_source.weight.arr, @ptrCast(frozen_flat.ptr)) != 0) return TrainerError.CheckpointSaveFailed;
-                try self.accelerator.sync();
-                try writer.writeInt(u64, @as(u64, frozen_total), .little);
-                for (frozen_flat) |value| {
+                try writer.writeInt(u64, @as(u64, snapshot.target_vocab), .little);
+                try writer.writeInt(u64, @as(u64, snapshot.target_dim), .little);
+                try writer.writeInt(u64, @as(u64, snapshot.target_weights.len), .little);
+                for (snapshot.target_weights) |value| {
                     const value_f32: f32 = @floatCast(value);
                     if (!std.math.isFinite(value_f32)) return TrainerError.InvalidEmbeddingWeight;
-                    _ = try checkedF32ToF16(value_f32);
                     try writeF32(writer, value_f32);
                 }
             } else {
                 try writer.writeByte(0);
             }
 
-            try writer.writeAll(self.knowledge_graph_nonce[0..]);
+            try writer.writeAll(snapshot.knowledge_graph_nonce[0..]);
+            try writer.writeAll(snapshot.training_graph_bytes);
+            try writer.writeAll(snapshot.knowledge_graph_bytes);
 
-            try writeNsirGraph(writer, self.nsir_graph, self.config);
-            try writeNsirGraph(writer, self.knowledge_nsir_graph, self.config);
-
-            try writer.writeInt(u64, @as(u64, tokenizer_data.len), .little);
-            try writer.writeAll(tokenizer_data);
+            try writer.writeInt(u64, @as(u64, snapshot.tokenizer_data.len), .little);
+            try writer.writeAll(snapshot.tokenizer_data);
             try writer.writeInt(u32, CHECKPOINT_TRAILER, .little);
 
             const final_crc = crc_writer.crc.final();
@@ -2734,11 +2860,7 @@ pub const DistributedTrainerFuthark = struct {
 
         try renamePath(checkpoint_tmp, path);
         checkpoint_committed = true;
-        tokenizer_tmp_committed = true;
-        deletePath(tokenizer_tmp);
         syncContainingDirectory(path);
-
-        std.debug.print("Checkpoint saved to {s} at step {d}\n", .{ path, self.global_step });
     }
 
     fn readCheckpointF16Array(
