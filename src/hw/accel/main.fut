@@ -4,6 +4,16 @@ let matmul_f16 [m][n][k] (a: [m][k]f16) (b: [k][n]f16) : *[m][n]f16 =
     map (\b_col ->
       f16.sum (map2 (f16.*) a_row b_col)) bt) a
 
+let oftb_scale_f32 : f32 = 0.7071067811865476
+
+let clamp_f16_value (v: f32) : f32 =
+  let safe = if f32.isnan v || f32.isinf v then 0f32 else v
+  in f32.max (-60000f32) (f32.min 60000f32 safe)
+
+let clamp_f16_weight (v: f32) : f32 =
+  let safe = if f32.isnan v || f32.isinf v then 0f32 else v
+  in f32.max (-65504f32) (f32.min 65504f32 safe)
+
 entry rsf_forward [n][half] (input: [n][half*2]f16)
   (weights_s: [half][half+1]f16) (weights_t: [half][half+1]f16)
   (clip_min: f16) (clip_max: f16) : *[n][half*2]f16 =
@@ -20,9 +30,7 @@ entry rsf_forward [n][half] (input: [n][half*2]f16)
       let value = f32.f16 weights_t[j][half] + f32.sum (map2 (\w x -> f32.f16 w * x) (weights_t[j][0:half] :> [half]f16) y1)
       in if f32.isnan value || f32.isinf value then 0f32 else value) (iota half)
     let y2 = map2 (+) x2 trans
-    let output = map (\value ->
-      let safe_value = if f32.isnan value || f32.isinf value then 0f32 else f32.max (-60000f32) (f32.min 60000f32 value)
-      in f16.f32 safe_value) (y1 ++ y2)
+    let output = map (\value -> f16.f32 (clamp_f16_value value)) (y1 ++ y2)
     in output :> [half*2]f16) input
 
 entry rsf_backward [n][half] (input: [n][half*2]f16) (grad_output: [n][half*2]f16)
@@ -68,13 +76,13 @@ entry sfd_update_mat [d][e] (weights: *[d][e]f16) (gradients: [d][e]f16) (learni
     let safe_v = if f32.isnan vf || f32.isinf vf then 0f32 else vf
     let safe_g = if f32.isnan gf || f32.isinf gf then 0f32 else f32.max (-1f32) (f32.min 1f32 gf)
     let next = f32.f16 momentum * safe_v + f32.f16 learning_rate * safe_g
-    in f16.f32 (f32.max (-65504f32) (f32.min 65504f32 next)))) velocity gradients
+    in f16.f32 (clamp_f16_weight next))) velocity gradients
   let new_weights = map2 (map2 (\w v ->
     let wf = f32.f16 w
     let vf = f32.f16 v
     let safe_w = if f32.isnan wf || f32.isinf wf then 0f32 else wf
     let safe_v = if f32.isnan vf || f32.isinf vf then 0f32 else vf
-    in f16.f32 (f32.max (-60000f32) (f32.min 60000f32 (safe_w - safe_v))))) weights (copy new_velocity)
+    in f16.f32 (clamp_f16_value (safe_w - safe_v)))) weights (copy new_velocity)
   in (new_weights, new_velocity)
 
 entry sfd_update_all_layers [num_layers][d][e] (weights: *[num_layers][d][e]f16) (gradients: [num_layers][d][e]f16) (learning_rate: f16) (momentum: f16) (velocity: *[num_layers][d][e]f16) : (*[num_layers][d][e]f16, *[num_layers][d][e]f16) =
@@ -84,6 +92,57 @@ entry sfd_update_all_layers [num_layers][d][e] (weights: *[num_layers][d][e]f16)
   let new_weights = map (\(w,_) -> w) updates
   let new_velocity = map (\(_,v) -> v) updates
   in (new_weights, new_velocity)
+
+let sfd_fisher_update_core [d][e]
+  (weights: [d][e]f16) (gradients: [d][e]f32)
+  (momentum_state: [d][e]f32) (fisher_state: [d][e]f32)
+  (learning_rate: f32) (momentum_beta: f32) (fisher_gamma: f32) (epsilon: f32)
+  : ([d][e]f16, [d][e]f32, [d][e]f32) =
+  let safe_beta = f32.max 0f32 (f32.min 0.99999f32 momentum_beta)
+  let safe_gamma = f32.max 0f32 (f32.min 0.99999f32 fisher_gamma)
+  let safe_eps = f32.max epsilon 1e-12f32
+  let momentum_next = map2 (map2 (\m g ->
+    let safe_g = if f32.isnan g || f32.isinf g then 0f32 else g
+    in safe_beta * m + safe_g)) momentum_state gradients
+  let fisher_next = map2 (map2 (\f g ->
+    let safe_g = if f32.isnan g || f32.isinf g then 0f32 else g
+    in safe_gamma * f + (1f32 - safe_gamma) * safe_g * safe_g)) fisher_state gradients
+  let weights_next = map3 (map3 (\w m f ->
+    let wf = f32.f16 w
+    let safe_w = if f32.isnan wf || f32.isinf wf then 0f32 else wf
+    let step = learning_rate * m / (f32.sqrt (f32.max f 0f32) + safe_eps)
+    in f16.f32 (clamp_f16_weight (safe_w - step)))) weights momentum_next fisher_next
+  in (weights_next, momentum_next, fisher_next)
+
+entry sfd_update_mat_fisher [d][e]
+  (weights: *[d][e]f16) (gradients: [d][e]f32)
+  (learning_rate: f32) (momentum_beta: f32) (fisher_gamma: f32) (epsilon: f32)
+  (momentum_state: *[d][e]f32) (fisher_state: *[d][e]f32)
+  : (*[d][e]f16, *[d][e]f32, *[d][e]f32) =
+  sfd_fisher_update_core weights gradients momentum_state fisher_state learning_rate momentum_beta fisher_gamma epsilon
+
+entry sfd_update_all_layers_fisher [num_layers][d][e]
+  (weights: *[num_layers][d][e]f16) (gradients: [num_layers][d][e]f32)
+  (learning_rate: f32) (momentum_beta: f32) (fisher_gamma: f32) (epsilon: f32)
+  (momentum_state: *[num_layers][d][e]f32) (fisher_state: *[num_layers][d][e]f32)
+  : (*[num_layers][d][e]f16, *[num_layers][d][e]f32, *[num_layers][d][e]f32) =
+  let updates = map4 (\w g m f ->
+    sfd_fisher_update_core w g m f learning_rate momentum_beta fisher_gamma epsilon
+  ) weights gradients momentum_state fisher_state
+  let new_weights = map (\(w,_,_) -> w) updates
+  let new_momentum = map (\(_,m,_) -> m) updates
+  let new_fisher = map (\(_,_,f) -> f) updates
+  in (new_weights, new_momentum, new_fisher)
+
+entry embedding_update_sfd [vocab_size][dim]
+  (weight: *[vocab_size][dim]f16) (grad_weight: [vocab_size][dim]f16)
+  (momentum_state: *[vocab_size][dim]f32) (fisher_state: *[vocab_size][dim]f32)
+  (learning_rate: f32) (momentum_beta: f32) (fisher_gamma: f32) (epsilon: f32)
+  : (*[vocab_size][dim]f16, *[vocab_size][dim]f32, *[vocab_size][dim]f32) =
+  let grad_f32 = map (map (\g ->
+    let gf = f32.f16 g
+    in if f32.isnan gf || f32.isinf gf then 0f32 else gf)) grad_weight
+  in sfd_fisher_update_core weight grad_f32 momentum_state fisher_state learning_rate momentum_beta fisher_gamma epsilon
 
 entry compute_loss [n][d] (output: [n][d]f16) (target: [n][d]f16) : f16 =
   let squared_diff = map2 (map2 (\o t -> (o f16.- t) f16.* (o f16.- t))) output target
@@ -218,9 +277,9 @@ entry batch_compute_loss_masked [batch_size][seq_len][d]
      else f16.f32 (safe_total / f32.i64 count)
 
 entry compute_initial_grad_l2_masked [batch_size][seq_len][d]
-  (outputs: [batch_size][seq_len][d]f16)
-  (targets: [batch_size][seq_len][d]f16)
-  (lengths: [batch_size]i64) : *[batch_size][seq_len][d]f16 =
+  (outputs: [batch_size][seq_len][d]f16) (targets: [batch_size][seq_len][d]f16)
+  (lengths: [batch_size]i64)
+  : *[batch_size][seq_len][d]f16 =
   map2 (\length bi ->
     let sample = outputs[bi]
     let target = targets[bi]
@@ -280,9 +339,7 @@ entry oftb_forward_single [seq_len][dim] (input: [seq_len][dim]f16) : *[seq_len]
     let x2 = map f32.f16 (row[half:dim] :> [half]f16)
     let new_x1 = map2 (\a b -> (a - b) * f32.f16 oftb_scale) x1 x2
     let new_x2 = map2 (\a b -> (a + b) * f32.f16 oftb_scale) x1 x2
-    let output = map (\value ->
-      let safe_value = if f32.isnan value || f32.isinf value then 0f32 else f32.max (-60000f32) (f32.min 60000f32 value)
-      in f16.f32 safe_value) (new_x1 ++ new_x2)
+    let output = map (\value -> f16.f32 (clamp_f16_value value)) (new_x1 ++ new_x2)
     in output :> [dim]f16) input
 
 entry oftb_backward_single [seq_len][dim] (grad_output: [seq_len][dim]f16) : *[seq_len][dim]f16 =
@@ -533,3 +590,378 @@ entry embedding_sum_squares [vocab_size][dim] (source: [vocab_size][dim]f16) : f
       in if f32.isnan x || f32.isinf x then 0f32 else x * x) row) source
   let total = f32.sum (flatten squared)
   in if f32.isnan total || f32.isinf total then 0f32 else total
+
+let rsf_stack_coupling_row [half]
+  (row: [half*2]f32)
+  (weights_s: [half][half+1]f16) (weights_t: [half][half+1]f16)
+  (clip_min_f32: f32) (clip_max_f32: f32) : [half*2]f32 =
+  let x1 = row[0:half] :> [half]f32
+  let x2 = row[half:half*2] :> [half]f32
+  let scale = map (\d ->
+    let sum = f32.f16 weights_s[d][half]
+              + f32.sum (map2 (\w x -> f32.f16 w * x) (weights_s[d][0:half] :> [half]f16) x2)
+    let clipped = f32.max clip_min_f32 (f32.min clip_max_f32 sum)
+    in f32.exp clipped) (iota half)
+  let y1 = map2 (*) x1 scale
+  let y2 = map2 (\x2_j j ->
+    let trans = f32.f16 weights_t[j][half]
+                + f32.sum (map2 (\w u -> f32.f16 w * u) (weights_t[j][0:half] :> [half]f16) y1)
+    in x2_j + (if f32.isnan trans || f32.isinf trans then 0f32 else trans)) x2 (iota half)
+  let o1 = map2 (\a b -> (a - b) * oftb_scale_f32) y1 y2
+  let o2 = map2 (\a b -> (a + b) * oftb_scale_f32) y1 y2
+  in (map clamp_f16_value (o1 ++ o2)) :> [half*2]f32
+
+let rsf_stack_invert_row [half]
+  (row: [half*2]f32)
+  (weights_s: [half][half+1]f16) (weights_t: [half][half+1]f16)
+  (clip_min_f32: f32) (clip_max_f32: f32) : [half*2]f32 =
+  let y1p = row[0:half] :> [half]f32
+  let y2p = row[half:half*2] :> [half]f32
+  let u1 = map2 (\a b -> (a + b) * oftb_scale_f32) y1p y2p
+  let u2 = map2 (\a b -> (b - a) * oftb_scale_f32) y1p y2p
+  let x2 = map (\d ->
+    let trans = f32.f16 weights_t[d][half]
+                + f32.sum (map2 (\w u -> f32.f16 w * u) (weights_t[d][0:half] :> [half]f16) u1)
+    let safe_trans = if f32.isnan trans || f32.isinf trans then 0f32 else trans
+    in u2[d] - safe_trans) (iota half)
+  let x1 = map (\d ->
+    let pre = f32.f16 weights_s[d][half]
+              + f32.sum (map2 (\w x -> f32.f16 w * x) (weights_s[d][0:half] :> [half]f16) x2)
+    let clipped = f32.max clip_min_f32 (f32.min clip_max_f32 pre)
+    in u1[d] / f32.exp clipped) (iota half)
+  in (x1 ++ x2) :> [half*2]f32
+
+entry rsf_stack_forward [batch_size][seq_len][half][num_layers]
+  (inputs: [batch_size][seq_len][half*2]f16)
+  (weights_s: [num_layers][half][half+1]f16)
+  (weights_t: [num_layers][half][half+1]f16)
+  (clip_min: f16) (clip_max: f16)
+  : *[batch_size][seq_len][half*2]f16 =
+  let clip_min_f32 = f32.f16 clip_min
+  let clip_max_f32 = f32.f16 clip_max
+  let flat = flatten inputs
+  let out_rows = map (\row ->
+    let row_f32 = map f32.f16 row
+    let result = loop cur = row_f32 for l < num_layers do
+      rsf_stack_coupling_row cur weights_s[l] weights_t[l] clip_min_f32 clip_max_f32
+    in map (\v -> f16.f32 (clamp_f16_value v)) result) flat
+  in copy (unflatten out_rows :> [batch_size][seq_len][half*2]f16)
+
+entry rsf_stack_inverse [batch_size][seq_len][half][num_layers]
+  (outputs: [batch_size][seq_len][half*2]f16)
+  (weights_s: [num_layers][half][half+1]f16)
+  (weights_t: [num_layers][half][half+1]f16)
+  (clip_min: f16) (clip_max: f16)
+  : *[batch_size][seq_len][half*2]f16 =
+  let clip_min_f32 = f32.f16 clip_min
+  let clip_max_f32 = f32.f16 clip_max
+  let flat = flatten outputs
+  let out_rows = map (\row ->
+    let row_f32 = map f32.f16 row
+    let result = loop cur = row_f32 for i < num_layers do
+      let l = num_layers - 1 - i
+      in rsf_stack_invert_row cur weights_s[l] weights_t[l] clip_min_f32 clip_max_f32
+    in map (\v -> f16.f32 (clamp_f16_value v)) result) flat
+  in copy (unflatten out_rows :> [batch_size][seq_len][half*2]f16)
+
+entry rsf_stack_backward_sfd_fused [batch_size][seq_len][half][num_layers]
+  (final_outputs: [batch_size][seq_len][half*2]f16)
+  (targets: [batch_size][seq_len][half*2]f16)
+  (originals: [batch_size][seq_len][half*2]f16)
+  (lengths: [batch_size]i64)
+  (weights_s: *[num_layers][half][half+1]f16)
+  (weights_t: *[num_layers][half][half+1]f16)
+  (momentum_s: *[num_layers][half][half+1]f32)
+  (momentum_t: *[num_layers][half][half+1]f32)
+  (fisher_s: *[num_layers][half][half+1]f32)
+  (fisher_t: *[num_layers][half][half+1]f32)
+  (learning_rate: f32)
+  (momentum_beta: f32)
+  (fisher_gamma: f32)
+  (epsilon: f32)
+  (clip_min: f32)
+  (clip_max: f32)
+  (reconstruction_alpha: f32)
+  (forward_scale: f32)
+  (logdet_weight: f32)
+  : (*[num_layers][half][half+1]f16, *[num_layers][half][half+1]f16,
+     *[num_layers][half][half+1]f32, *[num_layers][half][half+1]f32,
+     *[num_layers][half][half+1]f32, *[num_layers][half][half+1]f32,
+     *[batch_size][seq_len][half*2]f16,
+     f32, f32, f32) =
+  let n_tok = batch_size * seq_len
+  let d2 = half * 2
+  let flat_final = flatten final_outputs
+  let flat_targets = flatten targets
+  let flat_orig = flatten originals
+  let limits = map (\length -> i64.max 0 (i64.min seq_len length)) lengths
+  let valid_tokens = i64.sum limits
+  let count_elements = if valid_tokens > 0 then valid_tokens * d2 else 1
+  let count_elements_f32 = f32.i64 count_elements
+  let count_tokens_f32 = f32.max 1f32 (f32.i64 valid_tokens)
+  let active_flags = tabulate n_tok (\t ->
+    let b = t / seq_len
+    let j = t % seq_len
+    in j < limits[b])
+  let initial_grads = map3 (\y t act ->
+    map2 (\yv tv ->
+      let diff = f32.f16 yv - f32.f16 tv
+      let safe_diff = if f32.isnan diff || f32.isinf diff then 0f32 else f32.max (-100f32) (f32.min 100f32 diff)
+      in if act then 2f32 * safe_diff else 0f32) y t) flat_final flat_targets active_flags
+  let y_start = map (map f32.f16) flat_final
+  let gs_zero = replicate half (replicate (half + 1) 0f32)
+  let (gs_stack, gt_stack, x_stack, g_stack, ld_stack) =
+    loop (gs_acc, gt_acc, y_all, g_all, ld_all) =
+      (replicate num_layers (copy gs_zero),
+       replicate num_layers (copy gs_zero),
+       y_start,
+       initial_grads,
+       replicate n_tok 0f32)
+    for i < num_layers do
+      let l = num_layers - 1 - i
+      let ws = copy weights_s[l]
+      let wt = copy weights_t[l]
+      let per_tok = map3 (\y_row g_row act ->
+        let y1p = y_row[0:half] :> [half]f32
+        let y2p = y_row[half:d2] :> [half]f32
+        let g1p = g_row[0:half] :> [half]f32
+        let g2p = g_row[half:d2] :> [half]f32
+        let u1 = map2 (\a b -> (a + b) * oftb_scale_f32) y1p y2p
+        let u2 = map2 (\a b -> (b - a) * oftb_scale_f32) y1p y2p
+        let h1 = map2 (\a b -> (a + b) * oftb_scale_f32) g1p g2p
+        let h2 = map2 (\a b -> (b - a) * oftb_scale_f32) g1p g2p
+        let dy1_total = map (\j ->
+          h1[j] + f32.sum (map (\d -> h2[d] * f32.f16 wt[d][j]) (iota half))) (iota half)
+        let x2 = map (\d ->
+          let trans = f32.f16 wt[d][half]
+                      + f32.sum (map2 (\w u -> f32.f16 w * u) (wt[d][0:half] :> [half]f16) u1)
+          let safe_trans = if f32.isnan trans || f32.isinf trans then 0f32 else trans
+          in u2[d] - safe_trans) (iota half)
+        let pre_scale = map (\d ->
+          f32.f16 ws[d][half]
+          + f32.sum (map2 (\w x -> f32.f16 w * x) (ws[d][0:half] :> [half]f16) x2)) (iota half)
+        let clipped = map (\p -> f32.max clip_min (f32.min clip_max p)) pre_scale
+        let scale = map f32.exp clipped
+        let x1 = map2 (/) u1 scale
+        let dx1 = map2 (*) dy1_total scale
+        let ld_shift = if act then logdet_weight else 0f32
+        let ds = map3 (\p dt_j u_j ->
+          if p >= clip_min && p <= clip_max then dt_j * u_j + ld_shift else 0f32) pre_scale dy1_total u1
+        let dx2 = map (\j ->
+          h2[j] + f32.sum (map (\d -> ds[d] * f32.f16 ws[d][j]) (iota half))) (iota half)
+        let gs_l = map (\d ->
+          let row_body = map (\j -> ds[d] * x2[j]) (iota half)
+          in (row_body ++ [ds[d]]) :> [half+1]f32) (iota half)
+        let gt_l = map (\d ->
+          let row_body = map (\j -> h2[d] * u1[j]) (iota half)
+          in (row_body ++ [h2[d]]) :> [half+1]f32) (iota half)
+        let y_next = (x1 ++ x2) :> [half*2]f32
+        let g_next = (dx1 ++ dx2) :> [half*2]f32
+        let ld_tok = if act then f32.sum clipped else 0f32
+        in (gs_l, gt_l, y_next, g_next, ld_tok)) y_all g_all active_flags
+      let gs_l_total = reduce (map2 (map2 (+))) (copy gs_zero) (map (\(a,_,_,_,_) -> a) per_tok)
+      let gt_l_total = reduce (map2 (map2 (+))) (copy gs_zero) (map (\(_,b,_,_,_) -> b) per_tok)
+      let y_next_all = map (\(_,_,c,_,_) -> c) per_tok
+      let g_next_all = map (\(_,_,_,dd,_) -> dd) per_tok
+      let ld_next = map2 (+) ld_all (map (\(_,_,_,_,e) -> e) per_tok)
+      in (gs_acc with [l] = gs_l_total,
+          gt_acc with [l] = gt_l_total,
+          y_next_all,
+          g_next_all,
+          ld_next)
+  let gs_mean = map (map (map (\v -> v / count_tokens_f32))) gs_stack
+  let gt_mean = map (map (map (\v -> v / count_tokens_f32))) gt_stack
+  let loss_total = reduce (+) 0f32 (map3 (\y t act ->
+    if act then f32.sum (map2 (\yv tv ->
+      let diff = f32.f16 yv - f32.f16 tv
+      let safe = if f32.isnan diff || f32.isinf diff then 0f32 else diff
+      in safe * safe) y t) else 0f32) flat_final flat_targets active_flags)
+  let loss = loss_total / count_elements_f32
+  let recon_total = reduce (+) 0f32 (map3 (\x_row o_row act ->
+    if act then f32.sum (map2 (\xv ov ->
+      let diff = xv - f32.f16 ov
+      let safe = if f32.isnan diff || f32.isinf diff then 0f32 else diff
+      in safe * safe) x_row (map f32.f16 o_row)) else 0f32) x_stack flat_orig active_flags)
+  let recon_loss = recon_total / count_elements_f32
+  let logdet_total = reduce (+) 0f32 ld_stack
+  let logdet_mean = logdet_total / count_tokens_f32
+  let input_delta = map4 (\g_row x_row o_row act ->
+    map3 (\gv xv ov ->
+      let base = forward_scale * gv
+      let combined =
+        if act
+        then
+          let diff = xv - f32.f16 ov
+          let safe_diff = if f32.isnan diff || f32.isinf diff then 0f32 else f32.max (-100f32) (f32.min 100f32 diff)
+          in base + reconstruction_alpha * 2f32 * safe_diff / count_elements_f32
+        else base
+      in f16.f32 (f32.max (-65504f32) (f32.min 65504f32 combined))) g_row x_row o_row
+    ) g_stack x_stack flat_orig active_flags
+  let input_delta_3d = unflatten input_delta :> [batch_size][seq_len][half*2]f16
+  let s_updates = map4 (\w g m f ->
+    sfd_fisher_update_core w g m f learning_rate momentum_beta fisher_gamma epsilon
+    ) weights_s gs_mean momentum_s fisher_s
+  let t_updates = map4 (\w g m f ->
+    sfd_fisher_update_core w g m f learning_rate momentum_beta fisher_gamma epsilon
+    ) weights_t gt_mean momentum_t fisher_t
+  let new_weights_s = map (\(w,_,_) -> w) s_updates
+  let new_momentum_s = map (\(_,m,_) -> m) s_updates
+  let new_fisher_s = map (\(_,_,f) -> f) s_updates
+  let new_weights_t = map (\(w,_,_) -> w) t_updates
+  let new_momentum_t = map (\(_,m,_) -> m) t_updates
+  let new_fisher_t = map (\(_,_,f) -> f) t_updates
+  in (new_weights_s, new_weights_t,
+      new_momentum_s, new_momentum_t,
+      new_fisher_s, new_fisher_t,
+      input_delta_3d,
+      f32.max 0f32 loss, f32.max 0f32 recon_loss, logdet_mean)
+
+let bitmask_word_count (n: i64): i64 =
+  let safe_n = i64.max 0 n
+  in (safe_n + 63) / 64
+
+let bitmask_legality (i: i64) (j: i64) (n: i64): bool =
+  i >= 0 && j >= 0 && i < n && j < n && i != j
+
+let bitmask_self_similar_word (i: i64) (k: i64) (n: i64): u64 =
+  let base = k * 64
+  in loop mask = 0u64 for b < 64 do
+    let j = base + b
+    in if bitmask_legality i j n
+       then
+         let rel = i - j
+         let self_similar = rel > 0 && rel <= 3
+         in if self_similar
+            then mask u64.| (1u64 u64.<< u64.i64 b)
+            else mask
+       else mask
+
+let bitmask_pack_self_similar (n: i64): [][]u64 =
+  let safe_n = i64.max 0 n
+  let w = bitmask_word_count safe_n
+  in tabulate safe_n (\i -> tabulate w (\k -> bitmask_self_similar_word i k safe_n))
+
+let bitmask_popcount_row [w] (row: [w]u64): i64 =
+  reduce (+) 0i64 (map (\x -> i64.i32 (u64.popc x)) row)
+
+let bitmask_intersect_popcount [w] (a: [w]u64) (b: [w]u64): i64 =
+  reduce (+) 0i64 (map2 (\x y -> i64.i32 (u64.popc (x u64.& y))) a b)
+
+let bitmask_rows_matmul_counts [n][w] (a: [n][w]u64) (b: [n][w]u64): [n][n]f32 =
+  let bt = transpose b
+  in map (\arow ->
+    map (\bcol -> f32.i64 (bitmask_intersect_popcount arow bcol)) bt
+  ) a
+
+let bitmask_rows_bmma [n][w] (a: [n][w]u64) (b: [n][w]u64): [n][w]u64 =
+  let bt = transpose b
+  in map (\arow ->
+    map (\k ->
+      let base = k * 64
+      in loop mask = 0u64 for bit < 64 do
+        let j = base + bit
+        in if j < n && bitmask_intersect_popcount arow bt[j] > 0
+           then mask u64.| (1u64 u64.<< u64.i64 bit)
+           else mask
+    ) (iota w)
+  ) a
+
+let bitmask_signal_propagate [n][w] (adjacency: [n][w]u64) (signal: [n]f32): [n]f32 =
+  map (\i ->
+    let row = adjacency[i]
+    in loop acc = 0f32 for wi < w do
+      let word = row[wi]
+      let base = wi * 64
+      in loop inner = acc for b < 64 do
+        let j = base + b
+        let bit_set = (word u64.>> u64.i64 b) u64.& 1u64
+        in if bit_set != 0u64 && j < n
+           then inner + signal[j]
+           else inner
+  ) (iota n)
+
+let bitmask_signal_propagate_steps [n][w] (adjacency: [n][w]u64) (signal: [n]f32) (steps: i64) (decay: f32): [n]f32 =
+  let safe_decay = f32.max 0f32 (f32.min 1f32 decay)
+  in loop cur = copy signal for _it < (i64.max 0 steps) do
+    let propagated = bitmask_signal_propagate adjacency cur
+    in map2 (\p s -> s + safe_decay * p) propagated cur
+
+let bitmask_unions [n][w] (a: [n][w]u64) (b: [n][w]u64): [n][w]u64 =
+  map2 (map2 (u64.|)) a b
+
+let bitmask_intersections [n][w] (a: [n][w]u64) (b: [n][w]u64): [n][w]u64 =
+  map2 (map2 (u64.&)) a b
+
+let bitmask_symmetric_difference [n][w] (a: [n][w]u64) (b: [n][w]u64): [n][w]u64 =
+  map2 (map2 (u64.^)) a b
+
+let bitmask_row_densities [n][w] (a: [n][w]u64): [n]f32 =
+  let total_bits = w * 64
+  in if total_bits <= 0 then replicate n 0f32
+     else map (\row -> f32.i64 (bitmask_popcount_row row) / f32.i64 total_bits) a
+
+let bitmask_query_projection [n][w] (a: [n][w]u64) (query: [w]u64): [n]i64 =
+  map (\row -> bitmask_intersect_popcount row query) a
+
+entry pack_bitmask_self_similar (num_nodes: i64): [][]u64 =
+  bitmask_pack_self_similar num_nodes
+
+entry bitmask_pack_edges [ne] (srcs: [ne]i64) (tgts: [ne]i64) (num_nodes: i64) (symmetric: i64) : [][]u64 =
+  let n = i64.max 0 num_nodes
+  let w = bitmask_word_count n
+  let flat_targets = ne * 2
+  let sym = symmetric != 0
+  let all_srcs = srcs ++ map (\t -> if sym then t else 0) tgts :> [flat_targets]i64
+  let all_tgts = tgts ++ map (\s -> if sym then s else 0) srcs :> [flat_targets]i64
+  let indices = map2 (\s t ->
+    if s >= 0 && s < n && t >= 0 && t < n && s != t
+    then s * w + t / 64
+    else 0) all_srcs all_tgts
+  let values = map2 (\s t ->
+    if s >= 0 && s < n && t >= 0 && t < n && s != t
+    then 1u64 u64.<< u64.i64 (t % 64)
+    else 0u64) all_srcs all_tgts
+  let flat = hist (u64.|) 0u64 (n * w) indices values
+  in if n == 0 then replicate 0 (replicate 0 0u64)
+     else unflatten flat :> [n][w]u64
+
+entry bitmask_matmul_count [n][w] (a: [n][w]u64) (b: [n][w]u64): [][]f32 =
+  bitmask_rows_matmul_counts a b
+
+entry bitmask_matmul_boolean [n][w] (a: [n][w]u64) (b: [n][w]u64): [][]u64 =
+  bitmask_rows_bmma a b
+
+entry bitmask_propagate_signal [n][w] (adjacency: [n][w]u64) (signal: [n]f32): []f32 =
+  bitmask_signal_propagate adjacency signal
+
+entry bitmask_propagate_steps [n][w] (adjacency: [n][w]u64) (signal: [n]f32) (steps: i64) (decay: f32): []f32 =
+  bitmask_signal_propagate_steps adjacency signal steps decay
+
+entry bitmask_union_rows [n][w] (a: [n][w]u64) (b: [n][w]u64): [][]u64 =
+  bitmask_unions a b
+
+entry bitmask_and_rows [n][w] (a: [n][w]u64) (b: [n][w]u64): [][]u64 =
+  bitmask_intersections a b
+
+entry bitmask_xor_rows [n][w] (a: [n][w]u64) (b: [n][w]u64): [][]u64 =
+  bitmask_symmetric_difference a b
+
+entry bitmask_densities [n][w] (a: [n][w]u64): []f32 =
+  bitmask_row_densities a
+
+entry bitmask_query [n][w] (a: [n][w]u64) (query: [w]u64): []i64 =
+  bitmask_query_projection a query
+
+entry graph_batch_encode_bitmask [n] (data_hashes: [n]u64) (_seed: u64) : ([]u64, []f32, []f32, []f32, []f32, [][]u64, []i64, []i64) =
+  let (re_a, im_a, re_b, im_b) = graph_derive_qubit_states data_hashes
+  let ne = n * 3
+  let edge_srcs = tabulate ne (\flat_i ->
+    let node_i = flat_i / 3
+    let pred_k = flat_i % 3
+    in if node_i > pred_k then node_i else -1i64)
+  let edge_tgts = tabulate ne (\flat_i ->
+    let node_i = flat_i / 3
+    let pred_k = flat_i % 3
+    in if node_i > pred_k then node_i - pred_k - 1 else -1i64)
+  let bitmask = bitmask_pack_self_similar n
+  in (copy data_hashes, re_a, im_a, re_b, im_b, bitmask, edge_srcs, edge_tgts)
