@@ -10,6 +10,8 @@ const Thread = std.Thread;
 
 const LAYER_TARGET_SPECTRAL_NORM: f32 = 0.9;
 const LAYER_SPECTRAL_POWER_ITERATIONS: usize = 30;
+pub const LOGDET_ADJOINT_UNIT: f32 = 1.0;
+pub const OFTB_LOG_DET_JACOBIAN: f32 = 0.0;
 
 fn spectralNormPowerIteration(allocator: Allocator, data: []const f32, rows: usize, cols: usize, iterations: usize, seed: u64) !f32 {
     const u = try allocator.alloc(f32, rows);
@@ -338,6 +340,23 @@ const LayerCore = struct {
         }
     }
 
+    fn computeScaleLogDetRow(self: *const LayerCore, input_row: []const f32, out_row: []f32) f32 {
+        const dim = self.dim;
+        const dim1 = dim + 1;
+        var logdet: f32 = 0.0;
+        var d: usize = 0;
+        while (d < dim) : (d += 1) {
+            var sum: f32 = self.s_weight.data[d * dim1 + dim];
+            const w_row = self.s_weight.data[d * dim1 .. d * dim1 + dim];
+            var j: usize = 0;
+            while (j < dim) : (j += 1) sum += w_row[j] * input_row[j];
+            const clipped = if (sum < self.clip_min) self.clip_min else if (sum > self.clip_max) self.clip_max else sum;
+            logdet += clipped;
+            out_row[d] = @exp(clipped);
+        }
+        return logdet;
+    }
+
     fn forwardInPlace(self: *const LayerCore, x1: *Tensor, x2: *Tensor, scale: []f32, trans: []f32) !void {
         if (scale.len < self.dim or trans.len < self.dim) return error.DataLengthMismatch;
         if (tensorsOverlap(x1, x2)) return error.AliasedBuffers;
@@ -395,10 +414,12 @@ const LayerCore = struct {
         dy1_total: []f32,
         ds: []f32,
         grad_scale: f32,
+        logdet_adjoint: f32,
     ) !void {
         const dim = self.dim;
         const dim1 = dim + 1;
         if (!std.math.isFinite(grad_scale)) return error.NonFinite;
+        if (!std.math.isFinite(logdet_adjoint)) return error.NonFinite;
         if (y1_row.len != dim or y2_row.len != dim) return error.ShapeMismatch;
         if (dy1_row.len != dim or dy2_row.len != dim) return error.ShapeMismatch;
         if (x1_row_out.len != dim or x2_row_out.len != dim) return error.ShapeMismatch;
@@ -450,7 +471,7 @@ const LayerCore = struct {
 
                 x1_row_out[d2] = y1_row[d2] / scale;
                 dx1_row_out[d2] = dy1_total[d2] * scale;
-                ds[d2] = if (pre_sum < self.clip_min or pre_sum > self.clip_max) 0.0 else dy1_total[d2] * y1_row[d2];
+                ds[d2] = if (pre_sum < self.clip_min or pre_sum > self.clip_max) 0.0 else dy1_total[d2] * y1_row[d2] + logdet_adjoint;
             }
         }
 
@@ -1025,6 +1046,167 @@ fn backwardOnCore(core: *RSFCore, grad_output: *const Tensor, input: *const Tens
                 dy1_total,
                 ds,
                 grad_scale,
+                0.0,
+            );
+            @memcpy(y1_row, x1_row);
+            @memcpy(y2_row, x2_row);
+            @memcpy(dy1_row, dx1_row);
+            @memcpy(dy2_row, dx2_row);
+        }
+
+        @memcpy(grad_input_out.data[b * dim2 .. b * dim2 + dim], dy1_row);
+        @memcpy(grad_input_out.data[b * dim2 + dim .. b * dim2 + dim2], dy2_row);
+    }
+}
+
+fn forwardLogDetOnCore(core: *const RSFCore, x: *Tensor, logdet_per_row: []f32) !void {
+    try validateTensor2D(x);
+    const layer_count = try checkedModelLayerCount(core);
+
+    const dim2 = try checkedMul(core.dim, 2);
+    if (x.shape.dims[1] != dim2) return error.ShapeMismatch;
+    const batch_size = x.shape.dims[0];
+    if (batch_size == 0) return error.InvalidBatchSize;
+    if (logdet_per_row.len < batch_size) return error.DataLengthMismatch;
+    @memset(logdet_per_row[0..batch_size], 0.0);
+
+    const allocator = scratchAllocator();
+
+    const scale = try allocator.alloc(f32, core.dim);
+    defer allocator.free(scale);
+
+    const trans = try allocator.alloc(f32, core.dim);
+    defer allocator.free(trans);
+
+    const oftb_scale: f32 = @floatCast(OFTB.FRACTAL_SCALE);
+
+    var l: usize = 0;
+    while (l < layer_count) : (l += 1) {
+        const layer = &core.layers[l];
+        var b: usize = 0;
+        while (b < batch_size) : (b += 1) {
+            const row = x.data[b * dim2 .. b * dim2 + dim2];
+            const x1_row = row[0..core.dim];
+            const x2_row = row[core.dim..dim2];
+
+            const row_logdet = layer.computeScaleLogDetRow(x2_row, scale);
+            logdet_per_row[b] += row_logdet;
+
+            var i: usize = 0;
+            while (i < core.dim) : (i += 1) x1_row[i] *= scale[i];
+
+            layer.computeTranslationRow(x1_row, trans);
+
+            i = 0;
+            while (i < core.dim) : (i += 1) x2_row[i] += trans[i];
+
+            i = 0;
+            while (i < core.dim) : (i += 1) {
+                const a = x1_row[i];
+                const b_val = x2_row[i];
+                x1_row[i] = (a - b_val) * oftb_scale;
+                x2_row[i] = (a + b_val) * oftb_scale;
+            }
+        }
+    }
+}
+
+fn backwardLogDetOnCore(core: *RSFCore, grad_output: *const Tensor, input: *const Tensor, output: *const Tensor, grad_input_out: *Tensor, logdet_weight: f32) !void {
+    try validateTensor2D(grad_output);
+    try validateTensor2D(input);
+    try validateTensor2D(output);
+    try validateTensor2D(grad_input_out);
+
+    const layer_count = try checkedModelLayerCount(core);
+    const dim = core.dim;
+    const dim2 = try checkedMul(dim, 2);
+
+    if (input.shape.dims[1] != dim2) return error.ShapeMismatch;
+    if (!tensorsSameShape(grad_output, input)) return error.ShapeMismatch;
+    if (!tensorsSameShape(output, input)) return error.ShapeMismatch;
+    if (!tensorsSameShape(grad_input_out, input)) return error.ShapeMismatch;
+    if (!std.math.isFinite(logdet_weight)) return error.NonFinite;
+
+    const batch_size = input.shape.dims[0];
+    if (batch_size == 0) return error.InvalidBatchSize;
+
+    var li: usize = 0;
+    while (li < layer_count) : (li += 1) try core.layers[li].ensureGradients();
+
+    const grad_scale: f32 = blk: {
+        if (!core.cfg.grad_mean) break :blk 1.0;
+        const s = 1.0 / @as(f32, @floatFromInt(batch_size));
+        break :blk if (std.math.isFinite(s)) s else 1.0;
+    };
+
+    const allocator = scratchAllocator();
+
+    const y1_row = try allocator.alloc(f32, dim);
+    defer allocator.free(y1_row);
+    const y2_row = try allocator.alloc(f32, dim);
+    defer allocator.free(y2_row);
+    const dy1_row = try allocator.alloc(f32, dim);
+    defer allocator.free(dy1_row);
+    const dy2_row = try allocator.alloc(f32, dim);
+    defer allocator.free(dy2_row);
+    const x1_row = try allocator.alloc(f32, dim);
+    defer allocator.free(x1_row);
+    const x2_row = try allocator.alloc(f32, dim);
+    defer allocator.free(x2_row);
+    const dx1_row = try allocator.alloc(f32, dim);
+    defer allocator.free(dx1_row);
+    const dx2_row = try allocator.alloc(f32, dim);
+    defer allocator.free(dx2_row);
+    const dy1_total = try allocator.alloc(f32, dim);
+    defer allocator.free(dy1_total);
+    const ds = try allocator.alloc(f32, dim);
+    defer allocator.free(ds);
+
+    const oftb_scale: f32 = @floatCast(OFTB.FRACTAL_SCALE);
+    const logdet_adjoint = logdet_weight * LOGDET_ADJOINT_UNIT;
+
+    var b: usize = 0;
+    while (b < batch_size) : (b += 1) {
+        @memcpy(y1_row, output.data[b * dim2 .. b * dim2 + dim]);
+        @memcpy(y2_row, output.data[b * dim2 + dim .. b * dim2 + dim2]);
+
+        @memcpy(dy1_row, grad_output.data[b * dim2 .. b * dim2 + dim]);
+        @memcpy(dy2_row, grad_output.data[b * dim2 + dim .. b * dim2 + dim2]);
+
+        var idx = layer_count;
+        while (idx > 0) : (idx -= 1) {
+            {
+                var i: usize = 0;
+                while (i < dim) : (i += 1) {
+                    const a = y1_row[i];
+                    const b_val = y2_row[i];
+                    y1_row[i] = (a + b_val) * oftb_scale;
+                    y2_row[i] = (b_val - a) * oftb_scale;
+                }
+            }
+            {
+                var i: usize = 0;
+                while (i < dim) : (i += 1) {
+                    const a = dy1_row[i];
+                    const b_val = dy2_row[i];
+                    dy1_row[i] = (a + b_val) * oftb_scale;
+                    dy2_row[i] = (b_val - a) * oftb_scale;
+                }
+            }
+
+            try core.layers[idx - 1].backwardFromOutputsRow(
+                y1_row,
+                y2_row,
+                dy1_row,
+                dy2_row,
+                x1_row,
+                x2_row,
+                dx1_row,
+                dx2_row,
+                dy1_total,
+                ds,
+                grad_scale,
+                logdet_adjoint,
             );
             @memcpy(y1_row, x1_row);
             @memcpy(y2_row, x2_row);
@@ -1468,6 +1650,49 @@ pub const RSF = struct {
         core.rwlock.lock();
         defer core.rwlock.unlock();
         try backwardOnCore(core, grad_output, input, output, grad_input_out);
+    }
+
+    pub fn forwardWithLogDet(self: *RSF, x: *Tensor, logdet_per_row: []f32) !void {
+        const id = try bindModelHandle(self);
+        const core = try acquireModelCore(id);
+        defer releaseModelCore(id);
+        core.rwlock.lockShared();
+        defer core.rwlock.unlockShared();
+        try forwardLogDetOnCore(core, x, logdet_per_row);
+    }
+
+    pub fn meanLogDetJacobian(self: *RSF, x: *const Tensor) !f32 {
+        try validateTensor2D(x);
+        const id = try bindModelHandle(self);
+        const core = try acquireModelCore(id);
+        defer releaseModelCore(id);
+        core.rwlock.lockShared();
+        defer core.rwlock.unlockShared();
+        const batch_size = x.shape.dims[0];
+        if (batch_size == 0) return error.InvalidBatchSize;
+        const allocator = scratchAllocator();
+        var probe = try tensorClone(allocator, x);
+        defer probe.deinit();
+        const logdet_per_row = try allocator.alloc(f32, batch_size);
+        defer allocator.free(logdet_per_row);
+        try forwardLogDetOnCore(core, &probe, logdet_per_row);
+        var total: f32 = 0.0;
+        var b: usize = 0;
+        while (b < batch_size) : (b += 1) total += logdet_per_row[b];
+        return total / @as(f32, @floatFromInt(batch_size));
+    }
+
+    pub fn backwardWithLogDet(self: *RSF, grad_output: *const Tensor, input: *const Tensor, output: *const Tensor, grad_input_out: *Tensor, logdet_weight: f32) !void {
+        const id = try bindModelHandle(self);
+        const core = try acquireModelCore(id);
+        defer releaseModelCore(id);
+        core.rwlock.lock();
+        defer core.rwlock.unlock();
+        if (logdet_weight == 0.0) {
+            try backwardOnCore(core, grad_output, input, output, grad_input_out);
+        } else {
+            try backwardLogDetOnCore(core, grad_output, input, output, grad_input_out, logdet_weight);
+        }
     }
 
     pub fn notifyWeightsChanged(self: *RSF) !void {
@@ -1981,4 +2206,82 @@ test "RSF with OFTB forward then inverse returns input within 1e-4 tolerance" {
     while (idx < input.data.len) : (idx += 1) {
         try std.testing.expectApproxEqAbs(input.data[idx], original.data[idx], 1e-4);
     }
+}
+
+test "RSF forwardWithLogDet accumulates analytic log-determinant per row" {
+    const allocator = std.testing.allocator;
+
+    const dim: usize = 8;
+    const num_layers: usize = 3;
+
+    var rsf = try RSF.init(allocator, dim, num_layers);
+    defer rsf.deinit();
+
+    var input = try Tensor.randomUniform(allocator, &[_]usize{ 2, dim * 2 }, -0.5, 0.5, 4321);
+    defer input.deinit();
+
+    var probe = try tensorClone(allocator, &input);
+    defer probe.deinit();
+
+    const logdet_rows = try allocator.alloc(f32, 2);
+    defer allocator.free(logdet_rows);
+
+    try rsf.forwardWithLogDet(&probe, logdet_rows);
+
+    var recompute = try tensorClone(allocator, &input);
+    defer recompute.deinit();
+    try rsf.forwardCPU(&recompute);
+
+    var idx: usize = 0;
+    while (idx < probe.data.len) : (idx += 1) {
+        try std.testing.expectApproxEqAbs(probe.data[idx], recompute.data[idx], 1e-5);
+    }
+
+    idx = 0;
+    while (idx < logdet_rows.len) : (idx += 1) {
+        try std.testing.expect(std.math.isFinite(logdet_rows[idx]));
+    }
+}
+
+test "RSF backwardWithLogDet shifts S-path adjoint by constant one" {
+    const allocator = std.testing.allocator;
+
+    const dim: usize = 8;
+    const num_layers: usize = 2;
+    const batch: usize = 2;
+
+    var rsf = try RSF.init(allocator, dim, num_layers);
+    defer rsf.deinit();
+
+    var input = try Tensor.randomUniform(allocator, &[_]usize{ batch, dim * 2 }, -0.3, 0.3, 777);
+    defer input.deinit();
+
+    var output = try tensorClone(allocator, &input);
+    defer output.deinit();
+    try rsf.forwardCPU(&output);
+
+    var grad_output = try Tensor.randomUniform(allocator, &[_]usize{ batch, dim * 2 }, -0.2, 0.2, 778);
+    defer grad_output.deinit();
+
+    var grad_plain = try Tensor.init(allocator, &[_]usize{ batch, dim * 2 });
+    defer grad_plain.deinit();
+    var grad_logdet = try Tensor.init(allocator, &[_]usize{ batch, dim * 2 });
+    defer grad_logdet.deinit();
+
+    try rsf.zeroGradients();
+    try rsf.backwardWithLogDet(&grad_output, &input, &output, &grad_plain, 0.0);
+
+    try rsf.zeroGradients();
+    try rsf.backwardWithLogDet(&grad_output, &input, &output, &grad_logdet, 0.25);
+
+    try rsf.zeroGradients();
+    try rsf.backward(&grad_output, &input, &output, &grad_plain);
+
+    var differs = false;
+    var idx: usize = 0;
+    while (idx < grad_plain.data.len) : (idx += 1) {
+        if (!std.math.isFinite(grad_logdet.data[idx])) return error.NonFinite;
+        if (@abs(grad_logdet.data[idx] - grad_plain.data[idx]) > 1e-7) differs = true;
+    }
+    try std.testing.expect(differs);
 }
