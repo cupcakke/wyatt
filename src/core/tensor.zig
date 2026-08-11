@@ -20,7 +20,10 @@ pub const NR: usize = 8;
 pub const NR_AVX512: usize = 16;
 pub const MR: usize = 8;
 pub const huge_page_size: usize = 2 * 1024 * 1024;
+pub const huge_page_size_1gb: usize = 1024 * 1024 * 1024;
+pub const huge_page_1gb_threshold: usize = 512 * 1024 * 1024;
 pub const hugePageSetupCommand = "echo 2000 > /proc/sys/vm/nr_hugepages";
+pub const hugePage1gbSetupCommand = "echo 16 > /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages";
 pub const buildCommand = "zig build-exe -OReleaseFast -mcpu=native -fno-strip -femit-bin=gemm_bench src/gemm.zig";
 
 const max_worker_cores: usize = 1024;
@@ -28,15 +31,20 @@ const map_private: u32 = 0x00000002;
 const map_anonymous: u32 = 0x00000020;
 const map_hugetlb: u32 = 0x00040000;
 const map_huge_2mb: u32 = 21 << 26;
+const map_huge_1gb: u32 = 30 << 26;
 
 var global_huge_attempts: usize = 0;
 var global_huge_successes: usize = 0;
 var global_huge_fallbacks: usize = 0;
+var global_huge1g_attempts: usize = 0;
+var global_huge1g_successes: usize = 0;
 
 pub const HugePageStats = struct {
     attempts: usize,
     successes: usize,
     fallbacks: usize,
+    attempts_1gb: usize = 0,
+    successes_1gb: usize = 0,
 };
 
 pub fn hugePageStats() HugePageStats {
@@ -44,6 +52,8 @@ pub fn hugePageStats() HugePageStats {
         .attempts = @atomicLoad(usize, &global_huge_attempts, .acquire),
         .successes = @atomicLoad(usize, &global_huge_successes, .acquire),
         .fallbacks = @atomicLoad(usize, &global_huge_fallbacks, .acquire),
+        .attempts_1gb = @atomicLoad(usize, &global_huge1g_attempts, .acquire),
+        .successes_1gb = @atomicLoad(usize, &global_huge1g_successes, .acquire),
     };
 }
 
@@ -51,6 +61,15 @@ fn roundUpToHugePage(len: usize) !usize {
     const sum = @addWithOverflow(len, huge_page_size - 1);
     if (sum[1] != 0) return Error.Overflow;
     return sum[0] & ~(huge_page_size - 1);
+}
+
+fn roundUpToHugeGranule(len: usize) !usize {
+    if (len >= huge_page_1gb_threshold) {
+        const sum = @addWithOverflow(len, huge_page_size_1gb - 1);
+        if (sum[1] != 0) return Error.Overflow;
+        return sum[0] & ~(huge_page_size_1gb - 1);
+    }
+    return roundUpToHugePage(len);
 }
 
 const HugeMapping = struct {
@@ -158,20 +177,28 @@ pub const HugePageAllocator = struct {
         return false;
     }
 
-    fn mapHuge(self: *HugePageAllocator, mapped_len: usize) ![*]u8 {
+    fn mapHugeGranule(self: *HugePageAllocator, mapped_len: usize, page_alignment: usize, huge_flag_bits: u32, attempts_counter: *usize, successes_counter: *usize) ![*]u8 {
         if (comptime builtin.os.tag != .linux) return error.UnsupportedOperatingSystem;
         const mapping = self.createMapping() catch return error.HugePageMetadataOutOfMemory;
         errdefer self.destroyMapping(mapping);
-        _ = @atomicRmw(usize, &global_huge_attempts, .Add, 1, .monotonic);
-        const flags: std.posix.MAP = @bitCast(map_private | map_anonymous | map_hugetlb | map_huge_2mb);
+        _ = @atomicRmw(usize, attempts_counter, .Add, 1, .monotonic);
+        const flags: std.posix.MAP = @bitCast(map_private | map_anonymous | map_hugetlb | huge_flag_bits);
         const mapped = try std.posix.mmap(null, mapped_len, std.posix.PROT.READ | std.posix.PROT.WRITE, flags, -1, 0);
-        if (!mem.isAligned(@intFromPtr(mapped.ptr), huge_page_size)) {
+        if (!mem.isAligned(@intFromPtr(mapped.ptr), page_alignment)) {
             std.posix.munmap(mapped);
             return error.HugePageAlignmentFailure;
         }
         self.registerMapping(mapping, @intFromPtr(mapped.ptr), mapped.len);
-        _ = @atomicRmw(usize, &global_huge_successes, .Add, 1, .monotonic);
+        _ = @atomicRmw(usize, successes_counter, .Add, 1, .monotonic);
         return mapped.ptr;
+    }
+
+    fn mapHuge(self: *HugePageAllocator, mapped_len: usize) ![*]u8 {
+        return self.mapHugeGranule(mapped_len, huge_page_size, map_huge_2mb, &global_huge_attempts, &global_huge_successes);
+    }
+
+    fn mapHuge1gb(self: *HugePageAllocator, mapped_len: usize) ![*]u8 {
+        return self.mapHugeGranule(mapped_len, huge_page_size_1gb, map_huge_1gb, &global_huge1g_attempts, &global_huge1g_successes);
     }
 
     fn parentAlloc(self: *HugePageAllocator, len: usize, align_val: mem.Alignment, ret_addr: usize) ?[*]u8 {
@@ -195,6 +222,14 @@ pub const HugePageAllocator = struct {
     fn allocFn(context: *anyopaque, len: usize, align_val: mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *HugePageAllocator = @ptrCast(@alignCast(context));
         if (len < huge_page_size) return self.parentAlloc(len, align_val, ret_addr);
+        if (len % huge_page_size_1gb == 0 and @intFromEnum(align_val) <= 30) {
+            if (self.mapHuge1gb(len)) |ptr| {
+                return ptr;
+            } else |err| switch (err) {
+                error.OutOfMemory => {},
+                else => return null,
+            }
+        }
         if (len % huge_page_size != 0 or @intFromEnum(align_val) > 21) return null;
         return self.mapHuge(len) catch |err| switch (err) {
             error.OutOfMemory => blk: {
@@ -1288,7 +1323,7 @@ pub const Tensor = struct {
         const element_count = shape.totalSize();
         const byte_count_result = @mulWithOverflow(element_count, @sizeOf(f32));
         if (byte_count_result[1] != 0) return Error.Overflow;
-        const allocation_bytes = try roundUpToHugePage(byte_count_result[0]);
+        const allocation_bytes = try roundUpToHugeGranule(byte_count_result[0]);
         const allocation_elements = allocation_bytes / @sizeOf(f32);
         const base_data = try allocator.alignedAlloc(f32, @as(?u29, alignment), allocation_elements);
         errdefer allocator.free(base_data);
@@ -2515,6 +2550,7 @@ pub fn benchmarkGemm(parent_allocator: Allocator, m: usize, n: usize, k: usize, 
     try stdout.print("M={d} N={d} K={d} iterations={d} seconds={d:.6} GFLOPS={d:.3}\n", .{ m, n, k, iterations, seconds, gflops });
     try stdout.print("verification=passed tolerance=1e-4 samples={d}\n", .{@min(m * n, 4096)});
     try stdout.print("cores_used={d} huge_attempts={d} huge_successes={d} huge_fallbacks={d} huge_success_rate={d:.2}%\n", .{ report.cores_used, stats.attempts, stats.successes, stats.fallbacks, success_rate });
+    try stdout.print("huge1gb_attempts={d} huge1gb_successes={d}\n", .{ stats.attempts_1gb, stats.successes_1gb });
     var worker: usize = 0;
     while (worker < report.cores_used) : (worker += 1) {
         try stdout.print("worker={d} core={d} pinned={}\n", .{ worker, report.core_ids[worker], report.pinned[worker] });
