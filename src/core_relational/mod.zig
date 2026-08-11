@@ -170,6 +170,11 @@ pub const MemorySlice = vpu.MemorySlice;
 pub const VectorCache = vpu.VectorCache;
 pub const LNSValue = vpu.LNSValue;
 pub const LNSInstruction = vpu.LNSInstruction;
+pub const BitmaskMatrix = vpu.BitmaskMatrix;
+pub const BitmaskMatrixError = vpu.BitmaskMatrixError;
+pub const BitmaskStateView = vpu.BitmaskStateView;
+pub const U64x2 = vpu.U64x2;
+pub const tma_buffer_alignment = vpu.tma_buffer_alignment;
 
 pub const CQuantumState = c_api.CQuantumState;
 pub const CNode = c_api.CNode;
