@@ -2413,6 +2413,128 @@ pub const SFD = struct {
         self.step_count = @intCast(step_count_u64);
     }
 
+    pub fn updateFusedFisher(self: *SFD, gradients: *const Tensor, params: *Tensor, lr: f32) !void {
+        if (!self.initialized) return error.NotInitialized;
+        if (!std.math.isFinite(lr) or lr < 0.0) return error.InvalidLearningRate;
+        if (gradients.data.len != params.data.len) return error.ShapeMismatch;
+        if (gradients.data.len != self.param_size) return error.ShapeMismatch;
+
+        self.step_count +|= 1;
+
+        const g_data = gradients.data;
+        const w_data = params.data;
+        const m_data = self.momentum_buffer.data;
+        const f_data = self.fisher_diag.data;
+
+        const beta = std.math.clamp(self.beta1, @as(f32, 0.0), @as(f32, 0.999999));
+        const gamma = std.math.clamp(self.beta2, @as(f32, 0.0), @as(f32, 0.999999));
+        const eps = self.eps;
+        const f16_bound: f32 = 65504.0;
+
+        const warmup_steps_f = @as(f32, @floatFromInt(self.warmup_steps));
+        const step_f = @as(f32, @floatFromInt(self.step_count));
+        const warmup_factor: f32 = if (self.step_count <= self.warmup_steps and self.warmup_steps > 0) step_f / warmup_steps_f else 1.0;
+        const eff_lr = lr * warmup_factor;
+
+        const VLEN: usize = 8;
+        const vbeta: @Vector(VLEN, f32) = @splat(beta);
+        const vgamma: @Vector(VLEN, f32) = @splat(gamma);
+        const vone_minus_gamma: @Vector(VLEN, f32) = @splat(1.0 - gamma);
+        const veps: @Vector(VLEN, f32) = @splat(eps);
+        const veff_lr: @Vector(VLEN, f32) = @splat(eff_lr);
+        const vbound: @Vector(VLEN, f32) = @splat(f16_bound);
+        const vneg_bound: @Vector(VLEN, f32) = @splat(-f16_bound);
+        const vfisher_max: @Vector(VLEN, f32) = @splat(self.fisher_max);
+        const vzero: @Vector(VLEN, f32) = @splat(0.0);
+        const vone: @Vector(VLEN, f32) = @splat(1.0);
+        const vinf: @Vector(VLEN, f32) = @splat(std.math.inf(f32));
+
+        var i: usize = 0;
+        while (i + VLEN <= self.param_size) : (i += VLEN) {
+            const g: @Vector(VLEN, f32) = g_data[i..][0..VLEN].*;
+            const g_nonan = @select(f32, g == g, g, vzero);
+            const g_safe = @select(f32, @abs(g_nonan) != vinf, g_nonan, vzero);
+            const m_old: @Vector(VLEN, f32) = m_data[i..][0..VLEN].*;
+            const m_new = vbeta * m_old + g_safe;
+            m_data[i..][0..VLEN].* = m_new;
+            const f_old: @Vector(VLEN, f32) = f_data[i..][0..VLEN].*;
+            var f_new = vgamma * f_old + vone_minus_gamma * g_safe * g_safe;
+            f_new = @min(f_new, vfisher_max);
+            f_new = @select(f32, f_new == f_new, f_new, vone);
+            f_data[i..][0..VLEN].* = f_new;
+            const w_old: @Vector(VLEN, f32) = w_data[i..][0..VLEN].*;
+            const update_val = veff_lr * (m_new / (@sqrt(f_new) + veps));
+            const w_pre = w_old - update_val;
+            const w_clamped = @min(@max(w_pre, vneg_bound), vbound);
+            w_data[i..][0..VLEN].* = @select(f32, w_pre == w_pre, w_clamped, w_old);
+        }
+        while (i < self.param_size) : (i += 1) {
+            const g = g_data[i];
+            if (!std.math.isFinite(g)) continue;
+            m_data[i] = beta * m_data[i] + g;
+            var f_new = gamma * f_data[i] + (1.0 - gamma) * g * g;
+            f_new = @min(f_new, self.fisher_max);
+            if (!std.math.isFinite(f_new)) f_new = 1.0;
+            f_data[i] = f_new;
+            const update_val = eff_lr * m_data[i] / (@sqrt(f_new) + eps);
+            const w_new = std.math.clamp(w_data[i] - update_val, -f16_bound, f16_bound);
+            if (std.math.isFinite(w_new)) w_data[i] = w_new;
+        }
+    }
+
+    pub fn updateFusedFisherMulti(self: *SFD, gradients: []const Tensor, params: []*Tensor, lr: f32) !void {
+        if (!self.initialized) return error.NotInitialized;
+        var total: usize = 0;
+        for (params) |p| total += p.data.len;
+        if (total != self.param_size) return error.ShapeMismatch;
+        var offset: usize = 0;
+        for (params, 0..) |p, idx| {
+            const n = p.data.len;
+            if (gradients[idx].data.len != n) return error.ShapeMismatch;
+            const beta = std.math.clamp(self.beta1, @as(f32, 0.0), @as(f32, 0.999999));
+            const gamma = std.math.clamp(self.beta2, @as(f32, 0.0), @as(f32, 0.999999));
+            const warmup_steps_f = @as(f32, @floatFromInt(self.warmup_steps));
+            const step_f = @as(f32, @floatFromInt(self.step_count + 1));
+            const warmup_factor: f32 = if (self.step_count + 1 <= self.warmup_steps and self.warmup_steps > 0) step_f / warmup_steps_f else 1.0;
+            const eff_lr = lr * warmup_factor;
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                const g = gradients[idx].data[i];
+                if (!std.math.isFinite(g)) continue;
+                const mi = offset + i;
+                self.momentum_buffer.data[mi] = beta * self.momentum_buffer.data[mi] + g;
+                var f_new = gamma * self.fisher_diag.data[mi] + (1.0 - gamma) * g * g;
+                f_new = @min(f_new, self.fisher_max);
+                if (!std.math.isFinite(f_new)) f_new = 1.0;
+                self.fisher_diag.data[mi] = f_new;
+                const update_val = eff_lr * self.momentum_buffer.data[mi] / (@sqrt(f_new) + self.eps);
+                const w_new = std.math.clamp(p.data[i] - update_val, @as(f32, -65504.0), @as(f32, 65504.0));
+                if (std.math.isFinite(w_new)) p.data[i] = w_new;
+            }
+            offset += n;
+        }
+        self.step_count +|= 1;
+    }
+
+    pub fn writeBackFP16(params: *const Tensor, dst: []f16) !void {
+        if (dst.len != params.data.len) return error.ShapeMismatch;
+        var i: usize = 0;
+        const n = params.data.len;
+        while (i < n) : (i += 1) {
+            const v = params.data[i];
+            dst[i] = @floatCast(std.math.clamp(v, @as(f32, -65504.0), @as(f32, 65504.0)));
+        }
+    }
+
+    pub fn loadFromFP16(src: []const f16, params: *Tensor) !void {
+        if (src.len != params.data.len) return error.ShapeMismatch;
+        var i: usize = 0;
+        const n = params.data.len;
+        while (i < n) : (i += 1) {
+            params.data[i] = @floatCast(src[i]);
+        }
+    }
+
     pub fn warmStart(self: *SFD, prev_diag: *const Tensor) void {
         if (!self.initialized) return;
 
@@ -2736,5 +2858,88 @@ test "MARSVarianceReducer config" {
     try std.testing.expectEqual(@as(f32, 0.5), mars.momentum);
     try std.testing.expectEqual(@as(f32, 2.0), mars.scale_factor);
     try std.testing.expectEqual(@as(usize, 50), mars.snapshot_freq);
+}
+
+test "SFD fused Fisher update matches persistent momentum Fisher reference" {
+    const gpa = std.testing.allocator;
+    var opt = try SFD.initWithConfig(gpa, 16, .{ .warmup_steps = 0 });
+    defer opt.deinit();
+
+    var grads = try Tensor.init(gpa, &.{16});
+    defer grads.deinit();
+    var params = try Tensor.init(gpa, &.{16});
+    defer params.deinit();
+    var i: usize = 0;
+    while (i < 16) : (i += 1) {
+        grads.data[i] = 0.02 * @as(f32, @floatFromInt((i * 11) % 7)) - 0.05;
+        params.data[i] = 0.1 * @as(f32, @floatFromInt((i * 3) % 5)) - 0.2;
+    }
+    const initial_params = try gpa.dupe(f32, params.data);
+    defer gpa.free(initial_params);
+
+    const lr: f32 = 0.01;
+    try opt.updateFusedFisher(&grads, &params, lr);
+
+    i = 0;
+    while (i < 16) : (i += 1) {
+        const g = grads.data[i];
+        const m = opt.beta1 * 0.0 + g;
+        const f = @min(opt.beta2 * 1.0 + (1.0 - opt.beta2) * g * g, opt.fisher_max);
+        const expected = initial_params[i] - lr * m / (@sqrt(f) + opt.eps);
+        try std.testing.expectApproxEqAbs(expected, params.data[i], 1e-5);
+        try std.testing.expectApproxEqAbs(f, opt.fisher_diag.data[i], 1e-6);
+        try std.testing.expectApproxEqAbs(m, opt.momentum_buffer.data[i], 1e-6);
+    }
+}
+
+test "SFD fused multi-layer update applies per-tensor slices" {
+    const gpa = std.testing.allocator;
+    var opt = try SFD.initWithConfig(gpa, 12, .{ .warmup_steps = 0 });
+    defer opt.deinit();
+
+    var g1 = try Tensor.init(gpa, &.{8});
+    defer g1.deinit();
+    var g2 = try Tensor.init(gpa, &.{4});
+    defer g2.deinit();
+    var p1 = try Tensor.init(gpa, &.{8});
+    defer p1.deinit();
+    var p2 = try Tensor.init(gpa, &.{4});
+    defer p2.deinit();
+    p1.fill(0.05);
+    p2.fill(-0.05);
+    g1.fill(0.1);
+    g2.fill(-0.1);
+
+    const grads = [_]Tensor{ g1, g2 };
+    var params_list = [_]*Tensor{ &p1, &p2 };
+    try opt.updateFusedFisherMulti(&grads, &params_list, 0.01);
+    try std.testing.expectEqual(@as(usize, 1), opt.step_count);
+
+    const m = opt.beta1 * 0.0 + 0.1;
+    const f = @min(opt.beta2 * 1.0 + (1.0 - opt.beta2) * 0.01, opt.fisher_max);
+    const expected1 = 0.05 - 0.01 * m / (@sqrt(f) + opt.eps);
+    try std.testing.expectApproxEqAbs(expected1, p1.data[0], 1e-5);
+}
+
+test "SFD FP16 writeback clamps to representable range" {
+    const gpa = std.testing.allocator;
+    var params = try Tensor.init(gpa, &.{4});
+    defer params.deinit();
+    params.data[0] = 70000.0;
+    params.data[1] = -70000.0;
+    params.data[2] = 0.5;
+    params.data[3] = -2.25;
+
+    var out: [4]f16 = undefined;
+    try SFD.writeBackFP16(&params, &out);
+    try std.testing.expectApproxEqAbs(@as(f32, 65504.0), @as(f32, @floatCast(out[0])), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, -65504.0), @as(f32, @floatCast(out[1])), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), @as(f32, @floatCast(out[2])), 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.25), @as(f32, @floatCast(out[3])), 1e-3);
+
+    var back = try Tensor.init(gpa, &.{4});
+    defer back.deinit();
+    try SFD.loadFromFP16(&out, &back);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), back.data[2], 1e-3);
 }
 
