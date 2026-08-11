@@ -82,6 +82,12 @@ pub const SparseActivationManager = r_gpu.SparseActivationManager;
 pub const PowerGatingController = r_gpu.PowerGatingController;
 pub const RPGUStatistics = r_gpu.RPGUStatistics;
 pub const RouteKey = r_gpu.RouteKey;
+pub const P2PTransferManager = r_gpu.P2PTransferManager;
+pub const P2PDistributionReport = r_gpu.P2PDistributionReport;
+pub const P2PTransferStatistics = r_gpu.P2PTransferStatistics;
+pub const DeviceShardBuffer = r_gpu.DeviceShardBuffer;
+pub const DeviceShardSnapshot = r_gpu.DeviceShardSnapshot;
+pub const CudaP2PError = r_gpu.CudaP2PError;
 
 pub const EntangledStochasticSymmetryOptimizer = esso_optimizer.EntangledStochasticSymmetryOptimizer;
 pub const EssoOptimizationState = esso_optimizer.OptimizationState;

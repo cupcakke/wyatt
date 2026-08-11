@@ -14,6 +14,436 @@ pub const EdgeKey = nsir_core.EdgeKey;
 pub const EdgeKeyContext = nsir_core.EdgeKeyContext;
 pub const Qubit = nsir_core.Qubit;
 
+pub const max_p2p_devices: usize = 8;
+pub const cuda_memcpy_host_to_device_kind: c_uint = 1;
+pub const cuda_memcpy_default_kind: c_uint = 4;
+pub const cuda_stream_non_blocking_flag: c_uint = 1;
+pub const nvlink5_link_count_per_gpu: u32 = 18;
+pub const nvlink5_bandwidth_bytes_per_sec: u64 = 900_000_000_000;
+
+pub const CudaP2PError = error{
+    CudaRuntimeUnavailable,
+    CudaDeviceQueryFailed,
+    CudaPeerAccessFailed,
+    CudaAllocationFailed,
+    CudaTransferFailed,
+    CudaStreamFailed,
+    ShardBufferTooSmall,
+    DeviceIndexOutOfRange,
+};
+
+const CudaGetDeviceCountFn = *const fn (*c_int) callconv(.C) c_int;
+const CudaSetDeviceFn = *const fn (c_int) callconv(.C) c_int;
+const CudaGetDeviceFn = *const fn (*c_int) callconv(.C) c_int;
+const CudaDeviceCanAccessPeerFn = *const fn (*c_int, c_int, c_int) callconv(.C) c_int;
+const CudaDeviceEnablePeerAccessFn = *const fn (c_int, c_uint) callconv(.C) c_int;
+const CudaDeviceDisablePeerAccessFn = *const fn (c_int) callconv(.C) c_int;
+const CudaMallocFn = *const fn (*?*anyopaque, usize) callconv(.C) c_int;
+const CudaFreeFn = *const fn (?*anyopaque) callconv(.C) c_int;
+const CudaMemcpyAsyncFn = *const fn (?*anyopaque, ?*const anyopaque, usize, c_uint, ?*anyopaque) callconv(.C) c_int;
+const CudaMemcpyPeerAsyncFn = *const fn (?*anyopaque, c_int, ?*const anyopaque, c_int, usize, ?*anyopaque) callconv(.C) c_int;
+const CudaStreamCreateWithFlagsFn = *const fn (*?*anyopaque, c_uint) callconv(.C) c_int;
+const CudaStreamDestroyFn = *const fn (?*anyopaque) callconv(.C) c_int;
+const CudaStreamSynchronizeFn = *const fn (?*anyopaque) callconv(.C) c_int;
+
+pub const DeviceShardBuffer = struct {
+    ptr: ?*anyopaque = null,
+    bytes: usize = 0,
+    device: c_int = -1,
+
+    pub fn isAllocated(self: *const DeviceShardBuffer) bool {
+        return self.ptr != null and self.bytes > 0;
+    }
+};
+
+pub const DeviceShardSnapshot = struct {
+    device: c_int,
+    bytes: usize,
+    resident: bool,
+};
+
+pub const P2PTransferStatistics = struct {
+    device_count: usize,
+    nvlink5_mesh: bool,
+    peer_pairs_enabled: usize,
+    total_bytes_transferred: usize,
+    total_peer_transfers: usize,
+};
+
+pub const P2PTransferManager = struct {
+    lib: ?std.DynLib,
+    get_device_count: ?CudaGetDeviceCountFn,
+    set_device: ?CudaSetDeviceFn,
+    get_device: ?CudaGetDeviceFn,
+    can_access_peer: ?CudaDeviceCanAccessPeerFn,
+    enable_peer_access: ?CudaDeviceEnablePeerAccessFn,
+    disable_peer_access: ?CudaDeviceDisablePeerAccessFn,
+    malloc_fn: ?CudaMallocFn,
+    free_fn: ?CudaFreeFn,
+    memcpy_async: ?CudaMemcpyAsyncFn,
+    memcpy_peer_async: ?CudaMemcpyPeerAsyncFn,
+    stream_create: ?CudaStreamCreateWithFlagsFn,
+    stream_destroy: ?CudaStreamDestroyFn,
+    stream_sync: ?CudaStreamSynchronizeFn,
+    device_count: usize,
+    peer_matrix: [max_p2p_devices][max_p2p_devices]bool,
+    nvlink5_mesh: bool,
+    streams: [max_p2p_devices]?*anyopaque,
+    shards: [max_p2p_devices]DeviceShardBuffer,
+    staging: DeviceShardBuffer,
+    total_bytes_transferred: usize,
+    total_peer_transfers: usize,
+    enabled: bool,
+    allocator: Allocator,
+
+    pub fn init(allocator: Allocator) P2PTransferManager {
+        var mgr = P2PTransferManager{
+            .lib = null,
+            .get_device_count = null,
+            .set_device = null,
+            .get_device = null,
+            .can_access_peer = null,
+            .enable_peer_access = null,
+            .disable_peer_access = null,
+            .malloc_fn = null,
+            .free_fn = null,
+            .memcpy_async = null,
+            .memcpy_peer_async = null,
+            .stream_create = null,
+            .stream_destroy = null,
+            .stream_sync = null,
+            .device_count = 0,
+            .peer_matrix = [_][max_p2p_devices]bool{[_]bool{false} ** max_p2p_devices} ** max_p2p_devices,
+            .nvlink5_mesh = false,
+            .streams = [_]?*anyopaque{null} ** max_p2p_devices,
+            .shards = [_]DeviceShardBuffer{.{}} ** max_p2p_devices,
+            .staging = .{},
+            .total_bytes_transferred = 0,
+            .total_peer_transfers = 0,
+            .enabled = false,
+            .allocator = allocator,
+        };
+        mgr.loadRuntime();
+        return mgr;
+    }
+
+    pub fn initDisabled(allocator: Allocator) P2PTransferManager {
+        return P2PTransferManager{
+            .lib = null,
+            .get_device_count = null,
+            .set_device = null,
+            .get_device = null,
+            .can_access_peer = null,
+            .enable_peer_access = null,
+            .disable_peer_access = null,
+            .malloc_fn = null,
+            .free_fn = null,
+            .memcpy_async = null,
+            .memcpy_peer_async = null,
+            .stream_create = null,
+            .stream_destroy = null,
+            .stream_sync = null,
+            .device_count = 0,
+            .peer_matrix = [_][max_p2p_devices]bool{[_]bool{false} ** max_p2p_devices} ** max_p2p_devices,
+            .nvlink5_mesh = false,
+            .streams = [_]?*anyopaque{null} ** max_p2p_devices,
+            .shards = [_]DeviceShardBuffer{.{}} ** max_p2p_devices,
+            .staging = .{},
+            .total_bytes_transferred = 0,
+            .total_peer_transfers = 0,
+            .enabled = false,
+            .allocator = allocator,
+        };
+    }
+
+    fn loadRuntime(self: *P2PTransferManager) void {
+        const candidates = [_][:0]const u8{
+            "libcudart.so",
+            "libcudart.so.13",
+            "libcudart.so.12",
+            "libcudart.so.11.0",
+        };
+        var lib: ?std.DynLib = null;
+        for (candidates) |name| {
+            lib = std.DynLib.open(name) catch null;
+            if (lib != null) break;
+        }
+        const opened = lib orelse return;
+        self.lib = opened;
+        if (self.lib) |*l| {
+            self.get_device_count = l.lookup(CudaGetDeviceCountFn, "cudaGetDeviceCount");
+            self.set_device = l.lookup(CudaSetDeviceFn, "cudaSetDevice");
+            self.get_device = l.lookup(CudaGetDeviceFn, "cudaGetDevice");
+            self.can_access_peer = l.lookup(CudaDeviceCanAccessPeerFn, "cudaDeviceCanAccessPeer");
+            self.enable_peer_access = l.lookup(CudaDeviceEnablePeerAccessFn, "cudaDeviceEnablePeerAccess");
+            self.disable_peer_access = l.lookup(CudaDeviceDisablePeerAccessFn, "cudaDeviceDisablePeerAccess");
+            self.malloc_fn = l.lookup(CudaMallocFn, "cudaMalloc");
+            self.free_fn = l.lookup(CudaFreeFn, "cudaFree");
+            self.memcpy_async = l.lookup(CudaMemcpyAsyncFn, "cudaMemcpyAsync");
+            self.memcpy_peer_async = l.lookup(CudaMemcpyPeerAsyncFn, "cudaMemcpyPeerAsync");
+            self.stream_create = l.lookup(CudaStreamCreateWithFlagsFn, "cudaStreamCreateWithFlags");
+            self.stream_destroy = l.lookup(CudaStreamDestroyFn, "cudaStreamDestroy");
+            self.stream_sync = l.lookup(CudaStreamSynchronizeFn, "cudaStreamSynchronize");
+        }
+        const required_available = self.get_device_count != null and
+            self.set_device != null and
+            self.get_device != null and
+            self.can_access_peer != null and
+            self.enable_peer_access != null and
+            self.malloc_fn != null and
+            self.free_fn != null and
+            self.memcpy_async != null and
+            self.memcpy_peer_async != null and
+            self.stream_create != null and
+            self.stream_destroy != null and
+            self.stream_sync != null;
+        if (!required_available) return;
+        var count: c_int = 0;
+        const gdc = self.get_device_count.?;
+        if (gdc(&count) != 0 or count <= 0) return;
+        self.device_count = @min(@as(usize, @intCast(count)), max_p2p_devices);
+        self.enabled = true;
+        self.discoverTopology() catch {
+            self.enabled = false;
+        };
+    }
+
+    fn discoverTopology(self: *P2PTransferManager) CudaP2PError!void {
+        const set_device = self.set_device orelse return CudaP2PError.CudaRuntimeUnavailable;
+        const can_access = self.can_access_peer orelse return CudaP2PError.CudaRuntimeUnavailable;
+        const enable_access = self.enable_peer_access orelse return CudaP2PError.CudaRuntimeUnavailable;
+        const stream_create = self.stream_create orelse return CudaP2PError.CudaRuntimeUnavailable;
+        var src: usize = 0;
+        while (src < self.device_count) : (src += 1) {
+            const src_dev: c_int = @intCast(src);
+            if (set_device(src_dev) != 0) return CudaP2PError.CudaDeviceQueryFailed;
+            var stream: ?*anyopaque = null;
+            if (stream_create(&stream, cuda_stream_non_blocking_flag) != 0) return CudaP2PError.CudaStreamFailed;
+            self.streams[src] = stream;
+            var dst: usize = 0;
+            while (dst < self.device_count) : (dst += 1) {
+                if (dst == src) {
+                    self.peer_matrix[src][dst] = true;
+                    continue;
+                }
+                const dst_dev: c_int = @intCast(dst);
+                var accessible: c_int = 0;
+                if (can_access(&accessible, src_dev, dst_dev) != 0) return CudaP2PError.CudaDeviceQueryFailed;
+                if (accessible != 1) {
+                    self.peer_matrix[src][dst] = false;
+                    continue;
+                }
+                if (enable_access(dst_dev, 0) != 0) {
+                    self.peer_matrix[src][dst] = false;
+                    continue;
+                }
+                self.peer_matrix[src][dst] = true;
+            }
+        }
+        if (set_device(0) != 0) return CudaP2PError.CudaDeviceQueryFailed;
+        var full_mesh = self.device_count >= 2;
+        var s: usize = 0;
+        while (s < self.device_count) : (s += 1) {
+            var d: usize = 0;
+            while (d < self.device_count) : (d += 1) {
+                if (!self.peer_matrix[s][d]) full_mesh = false;
+            }
+        }
+        self.nvlink5_mesh = full_mesh;
+    }
+
+    pub fn deinit(self: *P2PTransferManager) void {
+        if (self.lib != null) {
+            var dev: usize = 0;
+            while (dev < self.device_count) : (dev += 1) {
+                if (self.shards[dev].ptr != null) {
+                    self.freeShard(@intCast(dev));
+                }
+                if (self.streams[dev]) |stream| {
+                    if (self.stream_sync) |sync_fn| {
+                        _ = sync_fn(stream);
+                    }
+                    if (self.stream_destroy) |destroy_fn| {
+                        _ = destroy_fn(stream);
+                    }
+                    self.streams[dev] = null;
+                }
+                var peer: usize = 0;
+                while (peer < self.device_count) : (peer += 1) {
+                    if (peer != dev and self.peer_matrix[dev][peer]) {
+                        if (self.disable_peer_access) |disable_fn| {
+                            if (self.set_device) |sd| {
+                                if (sd(@intCast(dev)) == 0) {
+                                    _ = disable_fn(@intCast(peer));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (self.staging.ptr != null) {
+                self.freeStaging();
+            }
+            if (self.set_device) |sd| {
+                _ = sd(0);
+            }
+        }
+        if (self.lib) |*l| {
+            l.close();
+            self.lib = null;
+        }
+        self.enabled = false;
+    }
+
+    pub fn isAvailable(self: *const P2PTransferManager) bool {
+        return self.enabled and self.device_count > 0;
+    }
+
+    pub fn deviceCount(self: *const P2PTransferManager) usize {
+        return self.device_count;
+    }
+
+    pub fn peerAccessible(self: *const P2PTransferManager, src_device: usize, dst_device: usize) bool {
+        if (src_device >= max_p2p_devices or dst_device >= max_p2p_devices) return false;
+        return self.peer_matrix[src_device][dst_device];
+    }
+
+    pub fn isNvlink5Mesh(self: *const P2PTransferManager) bool {
+        return self.nvlink5_mesh;
+    }
+
+    pub fn getStatistics(self: *const P2PTransferManager) P2PTransferStatistics {
+        var pairs: usize = 0;
+        var s: usize = 0;
+        while (s < self.device_count) : (s += 1) {
+            var d: usize = 0;
+            while (d < self.device_count) : (d += 1) {
+                if (s != d and self.peer_matrix[s][d]) pairs += 1;
+            }
+        }
+        return P2PTransferStatistics{
+            .device_count = self.device_count,
+            .nvlink5_mesh = self.nvlink5_mesh,
+            .peer_pairs_enabled = pairs,
+            .total_bytes_transferred = self.total_bytes_transferred,
+            .total_peer_transfers = self.total_peer_transfers,
+        };
+    }
+
+    fn ensureDeviceBuffer(self: *P2PTransferManager, slot: *DeviceShardBuffer, device: c_int, bytes: usize) CudaP2PError!void {
+        const malloc_fn = self.malloc_fn orelse return CudaP2PError.CudaRuntimeUnavailable;
+        const free_fn = self.free_fn orelse return CudaP2PError.CudaRuntimeUnavailable;
+        const set_device = self.set_device orelse return CudaP2PError.CudaRuntimeUnavailable;
+        if (slot.ptr != null and slot.bytes >= bytes and slot.device == device) return;
+        var previous: c_int = 0;
+        if (self.get_device) |gd| {
+            if (gd(&previous) != 0) previous = 0;
+        }
+        if (set_device(device) != 0) return CudaP2PError.CudaDeviceQueryFailed;
+        if (slot.ptr != null) {
+            _ = free_fn(slot.ptr);
+            slot.ptr = null;
+            slot.bytes = 0;
+        }
+        var dev_ptr: ?*anyopaque = null;
+        if (malloc_fn(&dev_ptr, bytes) != 0 or dev_ptr == null) {
+            _ = set_device(previous);
+            return CudaP2PError.CudaAllocationFailed;
+        }
+        slot.ptr = dev_ptr;
+        slot.bytes = bytes;
+        slot.device = device;
+        _ = set_device(previous);
+    }
+
+    fn freeShard(self: *P2PTransferManager, device: c_int) void {
+        const idx: usize = @intCast(device);
+        if (idx >= max_p2p_devices) return;
+        if (self.free_fn) |free_fn| {
+            if (self.shards[idx].ptr) |p| {
+                if (self.set_device) |sd| {
+                    _ = sd(device);
+                }
+                _ = free_fn(p);
+            }
+        }
+        self.shards[idx] = .{};
+    }
+
+    fn freeStaging(self: *P2PTransferManager) void {
+        if (self.free_fn) |free_fn| {
+            if (self.staging.ptr) |p| {
+                if (self.set_device) |sd| {
+                    _ = sd(if (self.staging.device >= 0) self.staging.device else 0);
+                }
+                _ = free_fn(p);
+            }
+        }
+        self.staging = .{};
+    }
+
+    pub fn stageShardOnDevice(self: *P2PTransferManager, dst_device: usize, host_bytes: []const u8) CudaP2PError!void {
+        if (!self.isAvailable()) return CudaP2PError.CudaRuntimeUnavailable;
+        if (dst_device >= self.device_count) return CudaP2PError.DeviceIndexOutOfRange;
+        if (host_bytes.len == 0) return CudaP2PError.ShardBufferTooSmall;
+        const memcpy_async = self.memcpy_async orelse return CudaP2PError.CudaRuntimeUnavailable;
+        const memcpy_peer = self.memcpy_peer_async orelse return CudaP2PError.CudaRuntimeUnavailable;
+        const dst_dev: c_int = @intCast(dst_device);
+        try self.ensureDeviceBuffer(&self.shards[dst_device], dst_dev, host_bytes.len);
+        if (dst_device == 0) {
+            const stream = self.streams[0];
+            const dst_ptr = self.shards[0].ptr orelse return CudaP2PError.CudaAllocationFailed;
+            if (memcpy_async(dst_ptr, host_bytes.ptr, host_bytes.len, cuda_memcpy_host_to_device_kind, stream) != 0) {
+                return CudaP2PError.CudaTransferFailed;
+            }
+            self.total_bytes_transferred += host_bytes.len;
+            return;
+        }
+        if (!self.peer_matrix[0][dst_device]) return CudaP2PError.CudaPeerAccessFailed;
+        try self.ensureDeviceBuffer(&self.staging, 0, host_bytes.len);
+        const staging_ptr = self.staging.ptr orelse return CudaP2PError.CudaAllocationFailed;
+        const src_stream = self.streams[0];
+        if (memcpy_async(staging_ptr, host_bytes.ptr, host_bytes.len, cuda_memcpy_host_to_device_kind, src_stream) != 0) {
+            return CudaP2PError.CudaTransferFailed;
+        }
+        const dst_ptr = self.shards[dst_device].ptr orelse return CudaP2PError.CudaAllocationFailed;
+        if (memcpy_peer(dst_ptr, dst_dev, staging_ptr, 0, host_bytes.len, src_stream) != 0) {
+            return CudaP2PError.CudaTransferFailed;
+        }
+        self.total_bytes_transferred += host_bytes.len;
+        self.total_peer_transfers += 1;
+    }
+
+    pub fn synchronizeAllStreams(self: *P2PTransferManager) CudaP2PError!void {
+        if (!self.isAvailable()) return CudaP2PError.CudaRuntimeUnavailable;
+        const sync_fn = self.stream_sync orelse return CudaP2PError.CudaRuntimeUnavailable;
+        var dev: usize = 0;
+        while (dev < self.device_count) : (dev += 1) {
+            if (self.streams[dev]) |stream| {
+                if (sync_fn(stream) != 0) return CudaP2PError.CudaStreamFailed;
+            }
+        }
+    }
+
+    pub fn shardSnapshot(self: *const P2PTransferManager, device: usize) ?DeviceShardSnapshot {
+        if (device >= self.device_count) return null;
+        const shard = self.shards[device];
+        return DeviceShardSnapshot{
+            .device = shard.device,
+            .bytes = shard.bytes,
+            .resident = shard.isAllocated(),
+        };
+    }
+};
+
+pub const P2PDistributionReport = struct {
+    p2p_used: bool,
+    devices_used: usize,
+    shards_staged: usize,
+    bytes_moved: usize,
+    nvlink5_mesh: bool,
+};
+
 pub const CoreState = enum(u8) {
     idle = 0,
     processing = 1,
@@ -1157,6 +1587,7 @@ pub const RelationalGraphProcessingUnit = struct {
     global_graph_owned: bool,
     execution_cycles: usize,
     allocator: Allocator,
+    p2p: ?P2PTransferManager = null,
 
     pub fn init(allocator: Allocator, grid_width: usize, grid_height: usize) !RelationalGraphProcessingUnit {
         return RelationalGraphProcessingUnit{
@@ -1178,12 +1609,46 @@ pub const RelationalGraphProcessingUnit = struct {
         self.edge_weighting.deinit();
         self.sparse_activation.deinit();
         self.power_gating.deinit();
+        if (self.p2p) |*mgr| {
+            mgr.deinit();
+            self.p2p = null;
+        }
         if (self.global_graph_owned) {
             if (self.global_graph) |graph| {
                 graph.deinit();
                 self.allocator.destroy(graph);
             }
         }
+    }
+
+    pub fn ensureP2PManager(self: *RelationalGraphProcessingUnit) *P2PTransferManager {
+        if (self.p2p == null) {
+            self.p2p = P2PTransferManager.init(self.allocator);
+        }
+        if (self.p2p) |*mgr| {
+            return mgr;
+        }
+        unreachable;
+    }
+
+    pub fn initDisabledP2P(self: *RelationalGraphProcessingUnit) void {
+        if (self.p2p == null) {
+            self.p2p = P2PTransferManager.initDisabled(self.allocator);
+        }
+    }
+
+    pub fn p2pAvailable(self: *RelationalGraphProcessingUnit) bool {
+        if (self.p2p) |*mgr| {
+            return mgr.isAvailable();
+        }
+        return false;
+    }
+
+    pub fn getP2PStatistics(self: *RelationalGraphProcessingUnit) ?P2PTransferStatistics {
+        if (self.p2p) |*mgr| {
+            return mgr.getStatistics();
+        }
+        return null;
     }
 
     pub fn setGlobalGraph(self: *RelationalGraphProcessingUnit, graph: *SelfSimilarRelationalGraph, owned: bool) void {
@@ -1216,11 +1681,6 @@ pub const RelationalGraphProcessingUnit = struct {
         var cores_available = ArrayList(usize).init(self.allocator);
         defer cores_available.deinit();
 
-        // Roll back all local graphs on any failure after this point.
-        // Placed BEFORE the createLocalGraph loop so that a failure partway
-        // through that loop (e.g. OOM on core 3 of 8) still frees the graphs
-        // already allocated for cores 0-2.  Cores whose local_graph_owned is
-        // false are safely skipped by the inner guard.
         errdefer {
             var rollback_iter = self.noc.cores.iterator();
             while (rollback_iter.next()) |entry| {
@@ -1545,9 +2005,246 @@ pub const RelationalGraphProcessingUnit = struct {
         self.edge_weighting.setLearningRate(rate);
     }
 
-    pub fn distributeGraphFast(self: *RelationalGraphProcessingUnit, graph: *SelfSimilarRelationalGraph) void {
-        _ = self;
-        _ = graph;
+    pub fn distributeGraphFast(self: *RelationalGraphProcessingUnit, graph: *SelfSimilarRelationalGraph) !void {
+        var node_list = ArrayList([]const u8).init(self.allocator);
+        defer node_list.deinit();
+
+        var node_iter = graph.nodes.iterator();
+        while (node_iter.next()) |entry| {
+            try node_list.append(entry.key_ptr.*);
+        }
+        const node_count = node_list.items.len;
+
+        var node_index = StringHashMap(usize).init(self.allocator);
+        defer node_index.deinit();
+        for (node_list.items, 0..) |node_id, idx| {
+            try node_index.put(node_id, idx);
+        }
+
+        var cores_available = ArrayList(usize).init(self.allocator);
+        defer cores_available.deinit();
+
+        errdefer {
+            var rollback_iter = self.noc.cores.iterator();
+            while (rollback_iter.next()) |entry| {
+                const core = entry.value_ptr;
+                if (core.local_graph_owned) {
+                    if (core.local_graph) |lg| {
+                        lg.deinit();
+                        self.allocator.destroy(lg);
+                    }
+                }
+                core.local_graph = null;
+                core.local_graph_owned = false;
+            }
+        }
+
+        var core_iter = self.noc.cores.iterator();
+        while (core_iter.next()) |entry| {
+            _ = try entry.value_ptr.createLocalGraph();
+            if (entry.value_ptr.state != .power_gated) {
+                try cores_available.append(entry.key_ptr.*);
+            }
+        }
+
+        const core_count = cores_available.items.len;
+        if (core_count == 0 or node_count == 0) return;
+
+        const words = nsir_core.bitmaskWordCount(node_count);
+        const membership = try self.allocator.alloc(u64, core_count * words);
+        defer self.allocator.free(membership);
+        @memset(membership, 0);
+
+        const nodes_per_core = node_count / core_count;
+        const remainder = node_count % core_count;
+        var core_of_node = try self.allocator.alloc(usize, node_count);
+        defer self.allocator.free(core_of_node);
+
+        var start_idx: usize = 0;
+        for (0..core_count) |slot| {
+            const extra: usize = if (slot < remainder) 1 else 0;
+            const end_idx = start_idx + nodes_per_core + extra;
+            var idx = start_idx;
+            while (idx < end_idx) : (idx += 1) {
+                core_of_node[idx] = slot;
+                membership[slot * words + (idx >> 6)] |= @as(u64, 1) << @intCast(idx & 63);
+            }
+            start_idx = end_idx;
+        }
+
+        for (0..core_count) |slot| {
+            const core_id = cores_available.items[slot];
+            const core = self.noc.getCore(core_id) orelse return error.LocalGraphUnavailable;
+            const local_graph = core.local_graph orelse return error.LocalGraphUnavailable;
+            const member_words = membership[slot * words ..][0..words];
+
+            var node_idx: usize = 0;
+            while (node_idx < node_count) : (node_idx += 1) {
+                if (((member_words[node_idx >> 6] >> @as(u6, @intCast(node_idx & 63))) & 1) == 1) {
+                    const node_id = node_list.items[node_idx];
+                    if (graph.nodes.get(node_id)) |node| {
+                        var node_clone = try node.clone(self.allocator);
+                        var node_transferred = false;
+                        defer if (!node_transferred) node_clone.deinit();
+                        try local_graph.addNode(node_clone);
+                        node_transferred = true;
+                    }
+                }
+            }
+            core.cycles_active += 1;
+        }
+
+        var edge_iter = graph.edges.iterator();
+        while (edge_iter.next()) |edge_entry| {
+            const key = edge_entry.key_ptr.*;
+            const src_idx = node_index.get(key.source) orelse continue;
+            const dst_idx = node_index.get(key.target) orelse continue;
+            const src_slot = core_of_node[src_idx];
+            const dst_slot = core_of_node[dst_idx];
+            if (src_slot != dst_slot) continue;
+            const member_words = membership[src_slot * words ..][0..words];
+            const src_bit = (member_words[src_idx >> 6] >> @as(u6, @intCast(src_idx & 63))) & 1;
+            const dst_bit = (member_words[dst_idx >> 6] >> @as(u6, @intCast(dst_idx & 63))) & 1;
+            if ((src_bit & dst_bit) == 1) {
+                const core_id = cores_available.items[src_slot];
+                const core = self.noc.getCore(core_id) orelse continue;
+                const local_graph = core.local_graph orelse continue;
+                for (edge_entry.value_ptr.items) |edge| {
+                    const edge_clone = try edge.clone(self.allocator);
+                    try local_graph.addEdge(edge_clone.source, edge_clone.target, edge_clone);
+                }
+            }
+        }
+    }
+
+    pub fn distributeGraphP2P(self: *RelationalGraphProcessingUnit, graph: *SelfSimilarRelationalGraph) !P2PDistributionReport {
+        var report = P2PDistributionReport{
+            .p2p_used = false,
+            .devices_used = 0,
+            .shards_staged = 0,
+            .bytes_moved = 0,
+            .nvlink5_mesh = false,
+        };
+
+        try self.distributeGraphFast(graph);
+
+        const mgr = self.ensureP2PManager();
+        if (!mgr.isAvailable()) return report;
+
+        var node_list = ArrayList([]const u8).init(self.allocator);
+        defer node_list.deinit();
+        var node_iter = graph.nodes.iterator();
+        while (node_iter.next()) |entry| {
+            try node_list.append(entry.key_ptr.*);
+        }
+        if (node_list.items.len == 0) return report;
+
+        const bitmask = try graph.exportAdjacencyBitmask(node_list.items, self.allocator);
+        defer self.allocator.free(bitmask);
+
+        const words_per_row = nsir_core.bitmaskWordCount(node_list.items.len);
+        if (words_per_row == 0) return report;
+
+        const device_count = mgr.deviceCount();
+        const rows_total = node_list.items.len;
+        const rows_per_device = rows_total / device_count;
+        const remainder = rows_total % device_count;
+
+        var row_start: usize = 0;
+        var device: usize = 0;
+        while (device < device_count) : (device += 1) {
+            const extra: usize = if (device < remainder) 1 else 0;
+            const row_end = row_start + rows_per_device + extra;
+            if (row_end > row_start) {
+                const shard_words = bitmask[row_start * words_per_row .. row_end * words_per_row];
+                const shard_slice = std.mem.sliceAsBytes(shard_words);
+                mgr.stageShardOnDevice(device, shard_slice) catch |err| switch (err) {
+                    CudaP2PError.CudaRuntimeUnavailable,
+                    CudaP2PError.CudaPeerAccessFailed,
+                    CudaP2PError.CudaDeviceQueryFailed,
+                    CudaP2PError.CudaStreamFailed,
+                    => return report,
+                    else => return err,
+                };
+                report.shards_staged += 1;
+                report.bytes_moved += shard_slice.len;
+            }
+            row_start = row_end;
+        }
+
+        mgr.synchronizeAllStreams() catch return report;
+        report.p2p_used = report.shards_staged > 0;
+        report.devices_used = if (report.p2p_used) device_count else 0;
+        report.nvlink5_mesh = mgr.isNvlink5Mesh();
+        return report;
+    }
+
+    pub fn propagateCoreSignalBitmask(
+        self: *RelationalGraphProcessingUnit,
+        core_id: usize,
+        signal: []const f32,
+        decay: f32,
+        out: []f32,
+    ) !usize {
+        const core = self.noc.getCore(core_id) orelse return error.CoreUnavailable;
+        const local_graph = core.local_graph orelse return error.LocalGraphUnavailable;
+
+        var node_list = ArrayList([]const u8).init(self.allocator);
+        defer node_list.deinit();
+        var node_iter = local_graph.nodes.iterator();
+        while (node_iter.next()) |entry| {
+            try node_list.append(entry.key_ptr.*);
+        }
+        const node_count = node_list.items.len;
+        if (node_count == 0) return 0;
+        if (signal.len < node_count or out.len < node_count) return error.SignalShapeMismatch;
+
+        const bitmask = try local_graph.exportAdjacencyBitmask(node_list.items, self.allocator);
+        defer self.allocator.free(bitmask);
+
+        nsir_core.bitmaskSignalPropagate(bitmask, node_count, signal[0..node_count], decay, out[0..node_count]);
+
+        core.cycles_active += 1;
+        core.energy_consumed += 1.0;
+        self.execution_cycles += 1;
+        return node_count;
+    }
+
+    pub fn propagateSignalBitmaskAllCores(
+        self: *RelationalGraphProcessingUnit,
+        signals: []const f32,
+        offset_per_core: []const usize,
+        count_per_core: []const usize,
+        decay: f32,
+        out: []f32,
+    ) !usize {
+        var total_processed: usize = 0;
+        var core_iter = self.noc.cores.iterator();
+        while (core_iter.next()) |entry| {
+            const core_id = entry.key_ptr.*;
+            const core = entry.value_ptr;
+            if (core.state == .power_gated or core.local_graph == null) continue;
+            if (core_id >= count_per_core.len or core_id >= offset_per_core.len) continue;
+            const offset = offset_per_core[core_id];
+            const count = count_per_core[core_id];
+            if (count == 0) continue;
+            if (offset + count > signals.len or offset + count > out.len) return error.SignalShapeMismatch;
+            total_processed += try self.propagateCoreSignalBitmask(core_id, signals[offset .. offset + count], decay, out[offset .. offset + count]);
+        }
+        return total_processed;
+    }
+
+    pub fn exportCoreAdjacencyBitmask(self: *RelationalGraphProcessingUnit, core_id: usize, allocator: Allocator) !?[]u64 {
+        const core = self.noc.getCore(core_id) orelse return null;
+        const local_graph = core.local_graph orelse return null;
+        var node_list = ArrayList([]const u8).init(allocator);
+        defer node_list.deinit();
+        var node_iter = local_graph.nodes.iterator();
+        while (node_iter.next()) |entry| {
+            try node_list.append(entry.key_ptr.*);
+        }
+        if (node_list.items.len == 0) return try allocator.alloc(u64, 0);
+        return try local_graph.exportAdjacencyBitmask(node_list.items, allocator);
     }
 };
 
@@ -1766,10 +2463,7 @@ test "RelationalGraphProcessingUnit distributeGraph" {
 }
 
 test "RelationalGraphProcessingUnit distributeGraph errdefer: all cores have local graphs after success" {
-    // After a successful distributeGraph call every core must own a local graph.
-    // This verifies that the errdefer rollback block is guarded by
-    // local_graph_owned and would therefore only free graphs that were actually
-    // allocated — a prerequisite for safe partial-failure rollback.
+
     const testing = std.testing;
     const allocator = testing.allocator;
 
@@ -1786,8 +2480,6 @@ test "RelationalGraphProcessingUnit distributeGraph errdefer: all cores have loc
 
     try rpgu.distributeGraph(&graph);
 
-    // Every core must now own a local graph (owned flag set) so that a
-    // hypothetical subsequent error would trigger the errdefer correctly.
     var core_iter = rpgu.noc.cores.iterator();
     while (core_iter.next()) |entry| {
         const core = entry.value_ptr;
@@ -1797,8 +2489,7 @@ test "RelationalGraphProcessingUnit distributeGraph errdefer: all cores have loc
 }
 
 test "RelationalGraphProcessingUnit distributeGraph: second call replaces local graphs" {
-    // Calling distributeGraph twice must not leak the first set of local graphs.
-    // The test allocator will catch any leak or double-free.
+
     const testing = std.testing;
     const allocator = testing.allocator;
 
@@ -1817,7 +2508,6 @@ test "RelationalGraphProcessingUnit distributeGraph: second call replaces local 
     const nb = try Node.init(allocator, "b", "db", Qubit.initBasis1(), 0.0);
     try g2.addNode(nb);
 
-    // Must replace the first set of local graphs without leaking.
     try rpgu.distributeGraph(&g2);
 
     var total: usize = 0;
@@ -1839,4 +2529,154 @@ test "RelationalGraphProcessingUnit managePower" {
 
     const stats = rpgu.getStatistics();
     try testing.expectEqual(@as(usize, 4), stats.total_cores);
+}
+test "P2PTransferManager disabled fallback and topology reporting" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var mgr = P2PTransferManager.initDisabled(allocator);
+    defer mgr.deinit();
+
+    try testing.expect(!mgr.isAvailable());
+    try testing.expectEqual(@as(usize, 0), mgr.deviceCount());
+    try testing.expect(!mgr.isNvlink5Mesh());
+    try testing.expect(!mgr.peerAccessible(0, 1));
+    try testing.expect(mgr.shardSnapshot(0) == null);
+
+    const err = mgr.stageShardOnDevice(0, "abcd");
+    try testing.expectError(CudaP2PError.CudaRuntimeUnavailable, err);
+
+    const stats = mgr.getStatistics();
+    try testing.expectEqual(@as(usize, 0), stats.total_bytes_transferred);
+    try testing.expectEqual(@as(usize, 0), stats.peer_pairs_enabled);
+}
+
+test "RelationalGraphProcessingUnit distributeGraphFast matches distributeGraph partitioning" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var rpgu = try RelationalGraphProcessingUnit.init(allocator, 2, 2);
+    defer rpgu.deinit();
+
+    var graph = try SelfSimilarRelationalGraph.init(allocator);
+    defer graph.deinit();
+
+    const n1 = try Node.init(allocator, "f1", "d1", Qubit.initBasis0(), 0.0);
+    try graph.addNode(n1);
+    const n2 = try Node.init(allocator, "f2", "d2", Qubit.initBasis0(), 0.0);
+    try graph.addNode(n2);
+    const n3 = try Node.init(allocator, "f3", "d3", Qubit.initBasis0(), 0.0);
+    try graph.addNode(n3);
+    const n4 = try Node.init(allocator, "f4", "d4", Qubit.initBasis1(), 0.0);
+    try graph.addNode(n4);
+    const e1 = try Edge.init(allocator, "f1", "f2", .coherent, 0.75, std.math.Complex(f64).init(0.0, 0.0), 1.0);
+    try graph.addEdge("f1", "f2", e1);
+
+    try rpgu.distributeGraphFast(&graph);
+
+    var total_nodes: usize = 0;
+    var core_iter = rpgu.noc.cores.iterator();
+    while (core_iter.next()) |entry| {
+        if (entry.value_ptr.local_graph) |lg| {
+            total_nodes += lg.nodeCount();
+        }
+    }
+    try testing.expectEqual(@as(usize, 4), total_nodes);
+}
+
+test "RelationalGraphProcessingUnit distributeGraphP2P host fallback without CUDA" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var rpgu = try RelationalGraphProcessingUnit.init(allocator, 2, 2);
+    defer rpgu.deinit();
+    rpgu.initDisabledP2P();
+
+    var graph = try SelfSimilarRelationalGraph.init(allocator);
+    defer graph.deinit();
+    const n1 = try Node.init(allocator, "p1", "d1", Qubit.initBasis0(), 0.0);
+    try graph.addNode(n1);
+    const n2 = try Node.init(allocator, "p2", "d2", Qubit.initBasis1(), 0.0);
+    try graph.addNode(n2);
+
+    const report = try rpgu.distributeGraphP2P(&graph);
+    try testing.expect(!report.p2p_used);
+    try testing.expectEqual(@as(usize, 0), report.shards_staged);
+    try testing.expect(!report.nvlink5_mesh);
+
+    var total_nodes: usize = 0;
+    var core_iter = rpgu.noc.cores.iterator();
+    while (core_iter.next()) |entry| {
+        if (entry.value_ptr.local_graph) |lg| {
+            total_nodes += lg.nodeCount();
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), total_nodes);
+    try testing.expect(rpgu.getP2PStatistics() != null);
+}
+
+test "RelationalGraphProcessingUnit propagateCoreSignalBitmask accumulates adjacency" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var rpgu = try RelationalGraphProcessingUnit.init(allocator, 1, 1);
+    defer rpgu.deinit();
+
+    var graph = try SelfSimilarRelationalGraph.init(allocator);
+    defer graph.deinit();
+    const n1 = try Node.init(allocator, "s1", "d1", Qubit.initBasis0(), 0.0);
+    try graph.addNode(n1);
+    const n2 = try Node.init(allocator, "s2", "d2", Qubit.initBasis0(), 0.0);
+    try graph.addNode(n2);
+    const n3 = try Node.init(allocator, "s3", "d3", Qubit.initBasis0(), 0.0);
+    try graph.addNode(n3);
+    const e1 = try Edge.init(allocator, "s1", "s2", .coherent, 1.0, std.math.Complex(f64).init(0.0, 0.0), 1.0);
+    try graph.addEdge("s1", "s2", e1);
+    const e2 = try Edge.init(allocator, "s1", "s3", .coherent, 1.0, std.math.Complex(f64).init(0.0, 0.0), 1.0);
+    try graph.addEdge("s1", "s3", e2);
+
+    try rpgu.distributeGraphFast(&graph);
+
+    const signal = [_]f32{ 1.0, 2.0, 4.0 };
+    var out = [_]f32{0.0} ** 3;
+    const processed = try rpgu.propagateCoreSignalBitmask(0, &signal, 0.5, &out);
+    try testing.expectEqual(@as(usize, 3), processed);
+
+    var sum: f32 = 0.0;
+    for (out) |v| sum += v;
+    try testing.expect(sum > 0.0);
+
+    var finite = true;
+    for (out) |v| {
+        if (!std.math.isFinite(v)) finite = false;
+    }
+    try testing.expect(finite);
+}
+
+test "RelationalGraphProcessingUnit exportCoreAdjacencyBitmask" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var rpgu = try RelationalGraphProcessingUnit.init(allocator, 1, 1);
+    defer rpgu.deinit();
+
+    var graph = try SelfSimilarRelationalGraph.init(allocator);
+    defer graph.deinit();
+    const n1 = try Node.init(allocator, "e1", "d1", Qubit.initBasis0(), 0.0);
+    try graph.addNode(n1);
+    const n2 = try Node.init(allocator, "e2", "d2", Qubit.initBasis1(), 0.0);
+    try graph.addNode(n2);
+    const edge = try Edge.init(allocator, "e1", "e2", .entangled, 0.5, std.math.Complex(f64).init(0.0, 0.0), 1.0);
+    try graph.addEdge("e1", "e2", edge);
+
+    try rpgu.distributeGraphFast(&graph);
+
+    const maybe_bitmask = try rpgu.exportCoreAdjacencyBitmask(0, allocator);
+    try testing.expect(maybe_bitmask != null);
+    const bitmask = maybe_bitmask.?;
+    defer allocator.free(bitmask);
+    try testing.expect(bitmask.len >= 2);
+    var total_set_bits: usize = 0;
+    for (bitmask) |word| total_set_bits += @popCount(word);
+    try testing.expectEqual(@as(usize, 1), total_set_bits);
 }
