@@ -8,6 +8,7 @@ pub fn build(b: *std.Build) void {
     const zk_enabled = b.option(bool, "zk", "Compile Circom ZK circuits") orelse false;
     const verify_enabled = b.option(bool, "verify", "Run Lean verification") orelse false;
     const rtl_enabled = b.option(bool, "rtl", "Compile Haskell RTL simulation") orelse false;
+    const skip_futhark = b.option(bool, "skip-futhark", "Skip running futhark codegen (assume generated files are present)") orelse false;
 
     const cpu_build_options = b.addOptions();
     cpu_build_options.addOption(bool, "gpu_acceleration", false);
@@ -25,20 +26,30 @@ pub fn build(b: *std.Build) void {
     const futhark_gpu_c = b.path("src/hw/accel/main_gpu.c");
     const futhark_include = b.path("src/hw/accel");
 
+    const accel_dir_path = "src/hw/accel";
+
     const futhark_cpu_step = b.addSystemCommand(&.{
         "futhark", "c", "--library",
-        "src/hw/accel/futhark_kernels.fut",
-        "-o",      "src/hw/accel/futhark_kernels",
+        "futhark_kernels.fut",
+        "-o",      "futhark_kernels",
     });
+    futhark_cpu_step.setCwd(b.path(accel_dir_path));
 
     const futhark_gpu_step = b.addSystemCommand(&.{
         "futhark", "cuda", "--library",
-        "src/hw/accel/main.fut",
-        "-o",      "src/hw/accel/main_gpu",
+        "main.fut",
+        "-o",      "main_gpu",
     });
+    futhark_gpu_step.setCwd(b.path(accel_dir_path));
 
     const core_relational_mod = b.createModule(.{
         .root_source_file = b.path("src/core_relational/mod.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const tensor_core_mod = b.createModule(.{
+        .root_source_file = b.path("src/hw/accel/tensor_core_matmul.zig"),
         .target = target,
         .optimize = optimize,
     });
@@ -52,9 +63,12 @@ pub fn build(b: *std.Build) void {
     inference_server_exe.linkLibC();
     inference_server_exe.addIncludePath(futhark_include);
     inference_server_exe.addCSourceFile(.{ .file = futhark_c, .flags = &.{"-O2"} });
-    inference_server_exe.step.dependOn(&futhark_cpu_step.step);
+    if (!skip_futhark) {
+        inference_server_exe.step.dependOn(&futhark_cpu_step.step);
+    }
     inference_server_exe.root_module.addOptions("build_options", cpu_build_options);
     inference_server_exe.root_module.addImport("core_relational", core_relational_mod);
+    inference_server_exe.root_module.addImport("tensor_core_matmul", tensor_core_mod);
     b.installArtifact(inference_server_exe);
 
     if (gpu_enabled) {
@@ -65,13 +79,6 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         distributed_futhark_exe.linkLibC();
-        // The CUDA-generated library (main_gpu.c, compiled via `futhark cuda
-        // --library` from main.fut) already contains every GPU entry point the
-        // distributed trainer needs and re-uses the same futhark_context_* and
-        // futhark_entry_* symbol names as the CPU library generated from
-        // futhark_kernels.fut. Linking both object files into the same binary
-        // is therefore a duplicate-symbol linker error, not a missing-symbol
-        // one, so only the CUDA library is linked here.
         distributed_futhark_exe.addCSourceFile(.{ .file = futhark_gpu_c, .flags = &.{"-O2"} });
         distributed_futhark_exe.addIncludePath(futhark_include);
         distributed_futhark_exe.addIncludePath(.{ .cwd_relative = "/usr/local/cuda/include" });
@@ -80,19 +87,28 @@ pub fn build(b: *std.Build) void {
         distributed_futhark_exe.linkSystemLibrary("cuda");
         distributed_futhark_exe.linkSystemLibrary("cudart");
         distributed_futhark_exe.linkSystemLibrary("nvrtc");
+        distributed_futhark_exe.linkSystemLibrary("cublas");
+        distributed_futhark_exe.linkSystemLibrary("cublasLt");
         distributed_futhark_exe.linkSystemLibrary("nccl");
         distributed_futhark_exe.linkSystemLibrary("m");
         distributed_futhark_exe.linkSystemLibrary("pthread");
         distributed_futhark_exe.linkSystemLibrary("dl");
         distributed_futhark_exe.root_module.addOptions("build_options", gpu_build_options);
         distributed_futhark_exe.root_module.addImport("core_relational", core_relational_mod);
-        distributed_futhark_exe.step.dependOn(&futhark_gpu_step.step);
+        distributed_futhark_exe.root_module.addImport("tensor_core_matmul", tensor_core_mod);
+        if (!skip_futhark) {
+            distributed_futhark_exe.step.dependOn(&futhark_gpu_step.step);
+        }
         b.installArtifact(distributed_futhark_exe);
 
         const distributed_futhark_install = b.addInstallArtifact(distributed_futhark_exe, .{});
         const distributed_futhark_step = b.step("distributed-futhark", "Build only the Futhark-accelerated distributed trainer");
         distributed_futhark_step.dependOn(&distributed_futhark_install.step);
     }
+
+    const regenerate_futhark_step = b.step("regen-futhark", "Regenerate both CPU and CUDA Futhark C sources from .fut files");
+    regenerate_futhark_step.dependOn(&futhark_cpu_step.step);
+    regenerate_futhark_step.dependOn(&futhark_gpu_step.step);
 
     const TestSpec = struct {
         step: []const u8,
@@ -131,8 +147,12 @@ pub fn build(b: *std.Build) void {
         t.linkLibC();
         t.addCSourceFile(.{ .file = futhark_c, .flags = &.{"-O2"} });
         t.addIncludePath(futhark_include);
-        t.step.dependOn(&futhark_cpu_step.step);
+        if (!skip_futhark) {
+            t.step.dependOn(&futhark_cpu_step.step);
+        }
         t.root_module.addOptions("build_options", cpu_build_options);
+        t.root_module.addImport("core_relational", core_relational_mod);
+        t.root_module.addImport("tensor_core_matmul", tensor_core_mod);
         const run = b.addRunArtifact(t);
         const step = b.step(spec.step, spec.desc);
         step.dependOn(&run.step);
@@ -233,9 +253,12 @@ pub fn build(b: *std.Build) void {
         exe.linkLibC();
         exe.addIncludePath(futhark_include);
         exe.addCSourceFile(.{ .file = futhark_c, .flags = &.{"-O2"} });
-        exe.step.dependOn(&futhark_cpu_step.step);
+        if (!skip_futhark) {
+            exe.step.dependOn(&futhark_cpu_step.step);
+        }
         exe.root_module.addOptions("build_options", cpu_build_options);
         exe.root_module.addImport("deps", bench_deps);
+        exe.root_module.addImport("tensor_core_matmul", tensor_core_mod);
         b.installArtifact(exe);
         const run = b.addRunArtifact(exe);
         bench_step.dependOn(&run.step);

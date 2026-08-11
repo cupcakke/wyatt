@@ -53,6 +53,7 @@ MAX_SEQ_LEN = int(os.environ.get("JAIDE_BENCH_MAX_SEQ_LEN", "256"))
 LEARNING_RATE = os.environ.get("JAIDE_BENCH_LR", "0.0001")
 REASONING_CYCLES = int(os.environ.get("JAIDE_BENCH_REASONING_CYCLES", "1"))
 RELATIONAL_PASS_INTERVAL = int(os.environ.get("JAIDE_BENCH_RELATIONAL_PASS_INTERVAL", "50"))
+JAIDE_RELATIONAL_FAST = os.environ.get("JAIDE_RELATIONAL_FAST", "1")
 NUM_GPUS = int(os.environ.get("JAIDE_BENCH_NUM_GPUS", "1"))
 RECONSTRUCTION_ALPHA = os.environ.get("JAIDE_BENCH_RECONSTRUCTION_ALPHA", "0.3")
 PHASE_A_STEPS = int(os.environ.get("JAIDE_BENCH_PHASE_A_STEPS", "500"))
@@ -743,6 +744,7 @@ def run_gpu_train_and_infer(
         train_env["NCCL_SHM_DISABLE"] = "0"
         train_env["NCCL_NVLS_ENABLE"] = "0"
         train_env["CUDA_DEVICE_ORDER"] = CUDA_DEVICE_ORDER
+        train_env["JAIDE_RELATIONAL_FAST"] = JAIDE_RELATIONAL_FAST
         futhark_cache_path = CHECKPOINT_MOUNT_PATH / "futhark_gpu_cache.bin"
         train_env["JAIDE_FUTHARK_CACHE"] = str(futhark_cache_path)
 
