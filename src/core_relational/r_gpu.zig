@@ -1622,13 +1622,12 @@ pub const RelationalGraphProcessingUnit = struct {
     }
 
     pub fn ensureP2PManager(self: *RelationalGraphProcessingUnit) *P2PTransferManager {
-        if (self.p2p == null) {
+        while (true) {
+            if (self.p2p) |*mgr| {
+                return mgr;
+            }
             self.p2p = P2PTransferManager.init(self.allocator);
         }
-        if (self.p2p) |*mgr| {
-            return mgr;
-        }
-        unreachable;
     }
 
     pub fn initDisabledP2P(self: *RelationalGraphProcessingUnit) void {
