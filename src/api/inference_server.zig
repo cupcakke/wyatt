@@ -1647,7 +1647,16 @@ pub const InferenceServer = struct {
                             _ = graph.encodeInformation(tensor_bytes) catch {};
                         }
 
-                        next_token = self.selectTokenFromFlowState(step_tensor.data) catch 0;
+                        const inversion_consistent = self.symplecticInversionDriftPasses(
+                            allocator,
+                            source_row,
+                            copy_len,
+                            flow_width,
+                            step_tensor.data,
+                        );
+                        if (inversion_consistent) {
+                            next_token = self.selectTokenFromFlowState(step_tensor.data) catch 0;
+                        }
                     }
                 }
             }
@@ -1962,7 +1971,16 @@ pub const InferenceServer = struct {
                                 _ = graph.encodeInformation(tensor_bytes) catch {};
                             }
 
-                            next_token = self.selectTokenFromFlowState(step_tensor.data) catch 0;
+                            const inversion_consistent = self.symplecticInversionDriftPasses(
+                                allocator,
+                                source_row,
+                                copy_len,
+                                flow_width,
+                                step_tensor.data,
+                            );
+                            if (inversion_consistent) {
+                                next_token = self.selectTokenFromFlowState(step_tensor.data) catch 0;
+                            }
                         }
                     }
                 }
@@ -2096,6 +2114,39 @@ pub const InferenceServer = struct {
         _ = stream.writeAll(response_buf.items) catch {};
     }
 
+    fn symplecticInversionDriftPasses(
+        self: *InferenceServer,
+        allocator: Allocator,
+        source_row: []const f32,
+        copy_len: usize,
+        flow_width: usize,
+        output: []const f32,
+    ) bool {
+        if (flow_width == 0 or output.len < flow_width) return false;
+        const model = if (self.model) |*m| m else return false;
+        const rsf = if (model.rsf) |*r| r else return false;
+        var check = Tensor.init(allocator, &.{ 1, flow_width }) catch return false;
+        defer check.deinit();
+        if (check.data.len < flow_width) return false;
+        @memcpy(check.data[0..flow_width], output[0..flow_width]);
+        rsf.inverse(&check) catch return false;
+        var max_drift: f64 = 0.0;
+        var ref_square_sum: f64 = 0.0;
+        var index: usize = 0;
+        while (index < flow_width) : (index += 1) {
+            const expected: f32 = if (index < copy_len and index < source_row.len) source_row[index] else 0.0;
+            const observed: f32 = check.data[index];
+            if (!std.math.isFinite(observed) or !std.math.isFinite(expected)) return false;
+            const delta = @as(f64, observed) - @as(f64, expected);
+            const magnitude = @abs(delta);
+            if (magnitude > max_drift) max_drift = magnitude;
+            ref_square_sum += @as(f64, expected) * @as(f64, expected);
+        }
+        const rms_reference = @sqrt(ref_square_sum / @as(f64, @floatFromInt(flow_width)));
+        const tolerance = 0.05 * @max(rms_reference, 1.0);
+        return max_drift <= tolerance;
+    }
+
     fn selectTokenFromFlowState(self: *InferenceServer, flow_state: []const f32) !u32 {
         if (self.embedding == null) return 0;
         const source = &self.embedding.?;
@@ -2126,14 +2177,30 @@ pub const InferenceServer = struct {
             var dot: f64 = 0.0;
             var candidate_norm_sq: f64 = 0.0;
             var row_finite = true;
-            for (candidate_row, 0..) |value, position| {
+            const vec_len = candidate_row.len - (candidate_row.len % 4);
+            var dot_vec: @Vector(4, f64) = @splat(0.0);
+            var norm_vec: @Vector(4, f64) = @splat(0.0);
+            var scan: usize = 0;
+            while (scan < vec_len) : (scan += 4) {
+                const block_f32: @Vector(4, f32) = candidate_row[scan..][0..4].*;
+                const state_f32: @Vector(4, f32) = state_row[scan..][0..4].*;
+                const block: @Vector(4, f64) = @floatCast(block_f32);
+                const state_block: @Vector(4, f64) = @floatCast(state_f32);
+                dot_vec += block * state_block;
+                norm_vec += block * block;
+            }
+            dot += @reduce(.Add, dot_vec);
+            candidate_norm_sq += @reduce(.Add, norm_vec);
+            while (scan < candidate_row.len) : (scan += 1) {
+                const promoted: f64 = @floatCast(candidate_row[scan]);
+                dot += promoted * @as(f64, state_row[scan]);
+                candidate_norm_sq += promoted * promoted;
+            }
+            for (candidate_row) |value| {
                 if (!std.math.isFinite(value)) {
                     row_finite = false;
                     break;
                 }
-                const promoted: f64 = @floatCast(value);
-                dot += promoted * @as(f64, state_row[position]);
-                candidate_norm_sq += promoted * promoted;
             }
             if (!row_finite) continue;
             if (!(candidate_norm_sq > 0.0)) continue;
