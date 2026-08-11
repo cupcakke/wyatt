@@ -28,8 +28,8 @@ pub fn configureGpuContext(
     if (comptime _build_gpu_enabled) {
         futhark_context_config_set_device(cfg, "");
         futhark_context_config_set_default_group_size(cfg, 256);
-        futhark_context_config_set_default_num_groups(cfg, 128);
-        futhark_context_config_set_default_tile_size(cfg, 32);
+        futhark_context_config_set_default_num_groups(cfg, 4096);
+        futhark_context_config_set_default_tile_size(cfg, 128);
         if (cache_file) |path| futhark_context_config_set_cache_file(cfg, path);
         return;
     }
@@ -73,6 +73,12 @@ pub extern "c" fn futhark_values_f16_3d_to_f32(ctx: ?*struct_futhark_context, ar
 
 pub extern "c" fn futhark_values_raw_f16_1d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f16_1d) ?*anyopaque;
 pub extern "c" fn futhark_values_raw_f16_2d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f16_2d) ?*anyopaque;
+pub extern "c" fn futhark_values_raw_f16_3d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f16_3d) ?*anyopaque;
+pub extern "c" fn futhark_values_raw_f32_1d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f32_1d) ?*anyopaque;
+pub extern "c" fn futhark_values_raw_f32_2d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f32_2d) ?*anyopaque;
+pub extern "c" fn futhark_values_raw_f32_3d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f32_3d) ?*anyopaque;
+pub extern "c" fn futhark_values_raw_u64_1d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_u64_1d) ?*anyopaque;
+pub extern "c" fn futhark_values_raw_i64_1d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_i64_1d) ?*anyopaque;
 pub extern "c" fn futhark_shape_f16_1d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f16_1d, dims: ?[*]i64) c_int;
 pub extern "c" fn futhark_shape_f16_2d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f16_2d, dims: ?[*]i64) c_int;
 

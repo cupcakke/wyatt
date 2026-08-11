@@ -44,7 +44,7 @@ entry rsf_backward [n][half] (input: [n][half*2]f16) (grad_output: [n][half*2]f1
       dy1_j f16.+ f16.sum (map2 (f16.*) wt_t_row dy2)) dy1 weights_t_t
     let ds = map2 (\ps j ->
       if ps f16.>= clip_min && ps f16.<= clip_max
-      then dy1_total[j] f16.* y1[j]
+      then dy1_total[j] f16.* y1[j] f16.+ f16.i32 1
       else f16.i32 0) pre_scale (iota half)
     in (ds, x2, dy2, y1)) input grad_output
   let ds_all  = map (\(a,_,_,_) -> a) per_tok

@@ -157,7 +157,7 @@ let rsf_backward_flow [half] (grad_out: [half*2]f32) (x: [half*2]f32) (s_weight:
   )
   let ds = tabulate half (\j ->
     let in_range = pre_scale[j] >= clip_min && pre_scale[j] <= clip_max
-    in if in_range then dy1_total[j] * y1[j] else 0f32
+    in if in_range then dy1_total[j] * y1[j] + 1f32 else 0f32
   )
   let dx1 = map2 (*) dy1_total scale
   let dx2 = tabulate half (\j ->

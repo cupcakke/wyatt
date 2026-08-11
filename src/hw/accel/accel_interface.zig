@@ -5,6 +5,11 @@ const core_tensor = @import("../../core/tensor.zig");
 const core_memory = @import("../../core/memory.zig");
 
 pub const gpu_enabled: bool = @import("build_options").gpu_acceleration;
+pub const blackwell_architecture = "sm_100a";
+pub const blackwell_sms: usize = 160;
+pub const default_num_groups: usize = 4096;
+pub const default_tile_size: usize = 128;
+pub const default_group_size: usize = 256;
 
 pub const AccelError = error{
     FutharkConfigFailed,

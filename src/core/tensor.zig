@@ -20,7 +20,9 @@ pub const NR: usize = 8;
 pub const NR_AVX512: usize = 16;
 pub const MR: usize = 8;
 pub const huge_page_size: usize = 2 * 1024 * 1024;
+pub const giant_page_size: usize = 1024 * 1024 * 1024;
 pub const hugePageSetupCommand = "echo 2000 > /proc/sys/vm/nr_hugepages";
+pub const giantPageSetupCommand = "echo 8 > /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages";
 pub const buildCommand = "zig build-exe -OReleaseFast -mcpu=native -fno-strip -femit-bin=gemm_bench src/gemm.zig";
 
 const max_worker_cores: usize = 1024;
@@ -28,6 +30,7 @@ const map_private: u32 = 0x00000002;
 const map_anonymous: u32 = 0x00000020;
 const map_hugetlb: u32 = 0x00040000;
 const map_huge_2mb: u32 = 21 << 26;
+const map_huge_1gb: u32 = 30 << 26;
 
 var global_huge_attempts: usize = 0;
 var global_huge_successes: usize = 0;
@@ -48,9 +51,10 @@ pub fn hugePageStats() HugePageStats {
 }
 
 fn roundUpToHugePage(len: usize) !usize {
-    const sum = @addWithOverflow(len, huge_page_size - 1);
+    const page = if (len >= giant_page_size) giant_page_size else huge_page_size;
+    const sum = @addWithOverflow(len, page - 1);
     if (sum[1] != 0) return Error.Overflow;
-    return sum[0] & ~(huge_page_size - 1);
+    return sum[0] & ~(page - 1);
 }
 
 const HugeMapping = struct {
@@ -163,9 +167,11 @@ pub const HugePageAllocator = struct {
         const mapping = self.createMapping() catch return error.HugePageMetadataOutOfMemory;
         errdefer self.destroyMapping(mapping);
         _ = @atomicRmw(usize, &global_huge_attempts, .Add, 1, .monotonic);
-        const flags: std.posix.MAP = @bitCast(map_private | map_anonymous | map_hugetlb | map_huge_2mb);
+        const page = if (mapped_len >= giant_page_size and mapped_len % giant_page_size == 0) giant_page_size else huge_page_size;
+        const huge_flag = if (page == giant_page_size) map_huge_1gb else map_huge_2mb;
+        const flags: std.posix.MAP = @bitCast(map_private | map_anonymous | map_hugetlb | huge_flag);
         const mapped = try std.posix.mmap(null, mapped_len, std.posix.PROT.READ | std.posix.PROT.WRITE, flags, -1, 0);
-        if (!mem.isAligned(@intFromPtr(mapped.ptr), huge_page_size)) {
+        if (!mem.isAligned(@intFromPtr(mapped.ptr), page)) {
             std.posix.munmap(mapped);
             return error.HugePageAlignmentFailure;
         }
@@ -195,13 +201,12 @@ pub const HugePageAllocator = struct {
     fn allocFn(context: *anyopaque, len: usize, align_val: mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *HugePageAllocator = @ptrCast(@alignCast(context));
         if (len < huge_page_size) return self.parentAlloc(len, align_val, ret_addr);
-        if (len % huge_page_size != 0 or @intFromEnum(align_val) > 21) return null;
-        return self.mapHuge(len) catch |err| switch (err) {
-            error.OutOfMemory => blk: {
-                _ = @atomicRmw(usize, &global_huge_fallbacks, .Add, 1, .monotonic);
-                break :blk self.parentAlloc(len, align_val, ret_addr);
-            },
-            else => null,
+        const page = if (len >= giant_page_size and len % giant_page_size == 0) giant_page_size else huge_page_size;
+        const required_alignment: u8 = if (page == giant_page_size) 30 else 21;
+        if (len % page != 0 or @intFromEnum(align_val) > required_alignment) return null;
+        return self.mapHuge(len) catch {
+            _ = @atomicRmw(usize, &global_huge_fallbacks, .Add, 1, .monotonic);
+            return self.parentAlloc(len, align_val, ret_addr);
         };
     }
 
