@@ -34,6 +34,10 @@ const _use_tensor = Tensor;
 pub const CHECKPOINT_MAGIC: [8]u8 = .{ 'J', 'A', 'I', 'D', 'E', 'C', 'K', 'P' };
 pub const CHECKPOINT_TRAILER: u32 = 0xDEADBEEF;
 
+pub const sfd_fisher_gamma_default: f32 = 0.99;
+pub const sfd_fisher_epsilon_default: f32 = 1e-8;
+pub const fused_logdet_weight_default: f32 = 0.0;
+
 pub const MGTLanguage = @typeInfo(@TypeOf(MGT.init)).@"fn".params[4].type.?;
 
 pub const TokenizerFactory = *const fn (
@@ -184,6 +188,9 @@ pub const TrainerConfig = struct {
     shuffle_target_control: bool = false,
     target_source_frozen: bool = true,
     spectral_depth_compensation: bool = true,
+    logdet_weight: f32 = fused_logdet_weight_default,
+    fisher_gamma: f32 = sfd_fisher_gamma_default,
+    fisher_epsilon: f32 = sfd_fisher_epsilon_default,
 };
 
 pub const TrainerComponents = struct {
@@ -258,6 +265,7 @@ pub const TrainerError = error{
     InvalidRelationalPassInterval,
     CheckpointSaveFailed,
     CheckpointSaveMustRunOnRoot,
+    CommBridgeUnavailable,
 };
 
 fn createConfiguredTokenizer(
@@ -378,6 +386,242 @@ fn CrcTrackingReader(comptime ReaderType: type) type {
     };
 }
 
+const StepTelemetry = struct {
+    step: u64 = 0,
+    loss: f32 = 0.0,
+    reconstruction_loss: f32 = 0.0,
+    logdet_mean: f32 = 0.0,
+    source_rms: f32 = 0.0,
+    finalized: bool = false,
+};
+
+const StepCommJob = struct {
+    step: u64,
+    local_fraction: f32,
+    learning_rate: f32,
+    momentum_beta: f32,
+    fisher_gamma: f32,
+    fisher_epsilon: f32,
+    apply_embedding_update: bool,
+    apply_spectral: bool,
+    local_step_increment: u64,
+    fused: accel.FusedStepResult,
+};
+
+const MailboxCommand = union(enum) {
+    step: StepCommJob,
+    shutdown,
+};
+
+const CommBridge = struct {
+    trainer: *DistributedTrainerFuthark,
+    allocator: std.mem.Allocator,
+    mailbox: std.ArrayList(MailboxCommand),
+    mutex: std.Thread.Mutex,
+    condition: std.Thread.Condition,
+    worker: ?std.Thread,
+    running: bool,
+    jobs_in_flight: usize,
+    last_error: ?anyerror,
+    telemetry: StepTelemetry,
+    pending_step_increments: u64,
+
+    fn init(trainer: *DistributedTrainerFuthark) CommBridge {
+        return CommBridge{
+            .trainer = trainer,
+            .allocator = trainer.allocator,
+            .mailbox = std.ArrayList(MailboxCommand).init(trainer.allocator),
+            .mutex = .{},
+            .condition = .{},
+            .worker = null,
+            .running = true,
+            .jobs_in_flight = 0,
+            .last_error = null,
+            .telemetry = .{},
+            .pending_step_increments = 0,
+        };
+    }
+
+    fn start(self: *CommBridge) !void {
+        self.worker = try std.Thread.spawn(.{}, CommBridge.workerMain, .{self});
+    }
+
+    fn stop(self: *CommBridge) void {
+        self.mutex.lock();
+        if (self.running) {
+            self.mailbox.append(.shutdown) catch {};
+            self.running = false;
+            self.condition.broadcast();
+        }
+        self.mutex.unlock();
+        if (self.worker) |thread| {
+            thread.join();
+            self.worker = null;
+        }
+        for (self.mailbox.items) |*command| {
+            switch (command.*) {
+                .step => |*job| job.fused.deinit(&self.trainer.accelerator.ctx),
+                .shutdown => {},
+            }
+        }
+        self.mailbox.deinit();
+    }
+
+    fn enqueueStep(self: *CommBridge, job: StepCommJob) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.mailbox.append(.{ .step = job });
+        self.jobs_in_flight += 1;
+        self.condition.signal();
+    }
+
+    fn waitIdle(self: *CommBridge) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.jobs_in_flight > 0) {
+            self.condition.wait(&self.mutex);
+        }
+        if (self.last_error) |err| {
+            self.last_error = null;
+            return err;
+        }
+    }
+
+    fn workerMain(self: *CommBridge) void {
+        while (true) {
+            self.mutex.lock();
+            while (self.running and self.mailbox.items.len == 0) {
+                self.condition.wait(&self.mutex);
+            }
+            if (self.mailbox.items.len == 0) {
+                self.mutex.unlock();
+                return;
+            }
+            const command = self.mailbox.orderedRemove(0);
+            self.mutex.unlock();
+
+            switch (command) {
+                .shutdown => {
+                    self.mutex.lock();
+                    self.running = false;
+                    self.jobs_in_flight -|= 1;
+                    self.condition.broadcast();
+                    self.mutex.unlock();
+                },
+                .step => |job_in| {
+                    var job = job_in;
+                    self.processStepJob(&job) catch |err| {
+                        self.mutex.lock();
+                        if (self.last_error == null) self.last_error = err;
+                        self.mutex.unlock();
+                    };
+                    self.mutex.lock();
+                    self.jobs_in_flight -|= 1;
+                    self.condition.broadcast();
+                    self.mutex.unlock();
+                },
+            }
+        }
+    }
+
+    fn processStepJob(self: *CommBridge, job: *StepCommJob) !void {
+        const trainer = self.trainer;
+        const ctx = &trainer.accelerator.ctx;
+        defer job.fused.deinit(ctx);
+
+        try ctx.syncLocked();
+
+        if (trainer.coordinator.world_size > 1) {
+            const ws = try trainer.accelerator.getStackDevicePtr(.weights_s);
+            const wt = try trainer.accelerator.getStackDevicePtr(.weights_t);
+            const mms = try trainer.accelerator.getStackDevicePtrF32(.momentum_s);
+            const mmt = try trainer.accelerator.getStackDevicePtrF32(.momentum_t);
+            {
+                trainer.nccl_mutex.lock();
+                defer trainer.nccl_mutex.unlock();
+                try trainer.coordinator.allReduceFloat16Avg(ws.ptr, ws.ptr, ws.count);
+                try trainer.coordinator.allReduceFloat16Avg(wt.ptr, wt.ptr, wt.count);
+                try trainer.coordinator.allReduceFloat32Avg(mms.ptr, mms.ptr, mms.count);
+                try trainer.coordinator.allReduceFloat32Avg(mmt.ptr, mmt.ptr, mmt.count);
+                try trainer.coordinator.synchronize();
+            }
+        }
+
+        if (job.apply_embedding_update) {
+            if (trainer.gpu_embedding) |*emb| {
+                if (trainer.coordinator.world_size > 1) {
+                    {
+                        ctx.mutex.lock();
+                        defer ctx.mutex.unlock();
+                        try emb.scaleGradient(try DistributedTrainerFuthark.checkedF32ToF16(job.local_fraction));
+                    }
+                    try ctx.syncLocked();
+                    const grad = try emb.getGradientDevicePtr();
+                    {
+                        trainer.nccl_mutex.lock();
+                        defer trainer.nccl_mutex.unlock();
+                        try trainer.coordinator.allReduceFloat16(grad.ptr, grad.ptr, grad.count);
+                        try trainer.coordinator.synchronize();
+                    }
+                }
+                {
+                    ctx.mutex.lock();
+                    defer ctx.mutex.unlock();
+                    try emb.applyUpdateFusedSFD(job.learning_rate, job.momentum_beta, job.fisher_gamma, job.fisher_epsilon);
+                }
+            }
+        }
+
+        if (job.apply_spectral) {
+            try trainer.applyEmbeddingSpectralNormalization();
+        }
+
+        const scalars = try job.fused.finalize(ctx);
+
+        var source_rms: f32 = 0.0;
+        if (trainer.gpu_embedding) |*emb| {
+            ctx.mutex.lock();
+            source_rms = emb.sourceRootMeanSquare() catch 0.0;
+            ctx.mutex.unlock();
+        }
+
+        var reduced_loss = scalars.loss;
+        var reduced_recon = scalars.reconstruction_loss;
+        var reduced_logdet = scalars.logdet_mean;
+        if (trainer.coordinator.world_size > 1) {
+            var weighted = [3]f32{
+                scalars.loss * job.local_fraction,
+                scalars.reconstruction_loss * job.local_fraction,
+                scalars.logdet_mean * job.local_fraction,
+            };
+            try trainer.allReduceFloat32Values(weighted[0..]);
+            reduced_loss = weighted[0];
+            reduced_recon = weighted[1];
+            reduced_logdet = weighted[2];
+        }
+        if (!std.math.isFinite(reduced_loss)) return TrainerError.InvalidLoss;
+        if (!std.math.isFinite(reduced_recon)) reduced_recon = 0.0;
+        if (!std.math.isFinite(reduced_logdet)) reduced_logdet = 0.0;
+
+        var step_increment: u64 = job.local_step_increment;
+        if (trainer.coordinator.world_size > 1) {
+            step_increment = try trainer.allReduceMaximumU64(job.local_step_increment);
+        }
+
+        self.mutex.lock();
+        self.telemetry = StepTelemetry{
+            .step = job.step,
+            .loss = reduced_loss,
+            .reconstruction_loss = reduced_recon,
+            .logdet_mean = reduced_logdet,
+            .source_rms = source_rms,
+            .finalized = true,
+        };
+        self.pending_step_increments +|= step_increment;
+        self.mutex.unlock();
+    }
+};
+
 pub const DistributedTrainerFuthark = struct {
     allocator: std.mem.Allocator,
     coordinator: *GPUCoordinator,
@@ -419,6 +663,9 @@ pub const DistributedTrainerFuthark = struct {
     shuffle_control_state: u64,
     shuffle_mutex: std.Thread.Mutex,
     relational_fast_mode: bool,
+    comm_bridge: ?*CommBridge = null,
+    nccl_mutex: std.Thread.Mutex = .{},
+    last_step_telemetry: StepTelemetry = .{},
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -734,6 +981,42 @@ pub const DistributedTrainerFuthark = struct {
         self.gpu_spectral_v = null;
     }
 
+    fn ensureCommBridgeStarted(self: *DistributedTrainerFuthark) !void {
+        if (self.comm_bridge != null) return;
+        const bridge = try self.allocator.create(CommBridge);
+        errdefer self.allocator.destroy(bridge);
+        bridge.* = CommBridge.init(self);
+        try bridge.start();
+        self.comm_bridge = bridge;
+    }
+
+    fn stopCommBridge(self: *DistributedTrainerFuthark) void {
+        if (self.comm_bridge) |bridge| {
+            bridge.stop();
+            self.allocator.destroy(bridge);
+            self.comm_bridge = null;
+        }
+    }
+
+    fn absorbCommTelemetry(self: *DistributedTrainerFuthark) !void {
+        const bridge = self.comm_bridge orelse return;
+        bridge.mutex.lock();
+        const increments = bridge.pending_step_increments;
+        bridge.pending_step_increments = 0;
+        self.last_step_telemetry = bridge.telemetry;
+        bridge.mutex.unlock();
+        if (increments > 0) {
+            self.global_step = try std.math.add(u64, self.global_step, increments);
+        }
+    }
+
+    fn waitCommIdleAbsorb(self: *DistributedTrainerFuthark) !void {
+        if (self.comm_bridge) |bridge| {
+            try bridge.waitIdle();
+        }
+        try self.absorbCommTelemetry();
+    }
+
     fn releaseTrainingFndsResources(self: *DistributedTrainerFuthark) void {
         if (self.training_fnds_index_id) |index_id| {
             _ = self.fnds_manager.removeIndex(index_id);
@@ -759,6 +1042,7 @@ pub const DistributedTrainerFuthark = struct {
     }
 
     pub fn deinit(self: *DistributedTrainerFuthark) void {
+        self.stopCommBridge();
         self.accelerator.sync() catch |err| {
             std.debug.print("[Rank {d}] WARN: accelerator.sync during deinit failed: {}\n", .{ self.coordinator.rank, err });
         };
@@ -1073,6 +1357,8 @@ pub const DistributedTrainerFuthark = struct {
 
     fn allReduceFloat32Values(self: *DistributedTrainerFuthark, values: []f32) !void {
         if (values.len == 0 or self.coordinator.world_size <= 1) return;
+        self.nccl_mutex.lock();
+        defer self.nccl_mutex.unlock();
         const byte_count = try std.math.mul(usize, values.len, @sizeOf(f32));
         const device_values = try self.coordinator.allocDeviceMemory(byte_count);
         defer self.coordinator.freeDeviceMemory(device_values);
@@ -1084,6 +1370,8 @@ pub const DistributedTrainerFuthark = struct {
 
     fn allReduceFloat32ValuesAvg(self: *DistributedTrainerFuthark, values: []f32) !void {
         if (values.len == 0 or self.coordinator.world_size <= 1) return;
+        self.nccl_mutex.lock();
+        defer self.nccl_mutex.unlock();
         const byte_count = try std.math.mul(usize, values.len, @sizeOf(f32));
         const device_values = try self.coordinator.allocDeviceMemory(byte_count);
         defer self.coordinator.freeDeviceMemory(device_values);
@@ -1095,6 +1383,8 @@ pub const DistributedTrainerFuthark = struct {
 
     fn allReduceMaximumU64Raw(self: *DistributedTrainerFuthark, value: u64, limit: u64) !u64 {
         if (self.coordinator.world_size <= 1) return value;
+        self.nccl_mutex.lock();
+        defer self.nccl_mutex.unlock();
         var arr = [1]f32{@as(f32, @floatFromInt(value))};
         const byte_count = @sizeOf(f32);
         const device_values = try self.coordinator.allocDeviceMemory(byte_count);
@@ -1415,12 +1705,6 @@ pub const DistributedTrainerFuthark = struct {
             }
             total_weighted_loss += @as(f64, step_result.loss) * step_result.sample_weight;
             total_sample_weight += step_result.sample_weight;
-            const local_step_increment: u64 = if (step_result.sample_weight > 0.0) 1 else 0;
-            const global_step_increment = if (self.coordinator.world_size > 1)
-                try self.allReduceMaximumU64(local_step_increment)
-            else
-                local_step_increment;
-            self.global_step = try std.math.add(u64, self.global_step, global_step_increment);
 
             if (self.coordinator.isRoot() and (self.global_step <= 50 or self.global_step % 10 == 0)) {
                 std.debug.print("[Step {d}] Loss: {d:.6} | Recon: {d:.6}\n", .{
@@ -1436,6 +1720,8 @@ pub const DistributedTrainerFuthark = struct {
                 prepared.deinit();
             }
         }
+
+        try self.waitCommIdleAbsorb();
 
         const reduce_buf = [2]f64{ total_weighted_loss, total_sample_weight };
         var reduce_f32 = [2]f32{
@@ -1626,7 +1912,9 @@ pub const DistributedTrainerFuthark = struct {
         }
 
         if (self.relational_fast_mode) {
-            self.r_gpu.distributeGraphFast(self.nsir_graph);
+            self.r_gpu.distributeGraphFast(self.nsir_graph) catch |err| {
+                std.debug.print("[Rank {d}] WARN: r_gpu.distributeGraphFast failed: {}\n", .{ self.coordinator.rank, err });
+            };
         } else {
             self.r_gpu.distributeGraph(self.nsir_graph) catch |err| {
                 std.debug.print("[Rank {d}] WARN: r_gpu.distributeGraph failed: {}\n", .{ self.coordinator.rank, err });
@@ -1702,8 +1990,8 @@ pub const DistributedTrainerFuthark = struct {
         reconstruction_loss: f32,
         source_rms: f32,
         sample_weight: f64,
+        logdet_mean: f32 = 0.0,
     };
-
 
     const PreparedBatch = struct {
         allocator: std.mem.Allocator,
@@ -1858,55 +2146,11 @@ pub const DistributedTrainerFuthark = struct {
         return flag[0] > 0.5;
     }
 
-    fn reduceEmbeddingGradientInPlace(
-        self: *DistributedTrainerFuthark,
-        embedding: *accel.EmbeddingAccelerator,
-        local_fraction: f32,
-    ) !void {
-        if (self.coordinator.world_size <= 1) return;
-        if (!std.math.isFinite(local_fraction) or local_fraction < 0.0 or local_fraction > 1.0) return TrainerError.InvalidReductionWeight;
-        const scale = try checkedF32ToF16(local_fraction);
-        try embedding.scaleGradient(scale);
-        try self.accelerator.sync();
-        const gradient_buffer = try embedding.getGradientDevicePtr();
-        try self.coordinator.allReduceFloat16(gradient_buffer.ptr, gradient_buffer.ptr, gradient_buffer.count);
-        try self.coordinator.synchronize();
-    }
-
-    fn reduceLayerStateInPlace(
-        self: *DistributedTrainerFuthark,
-        local_fraction: f32,
-    ) !void {
-        if (self.coordinator.world_size <= 1) return;
-        if (!std.math.isFinite(local_fraction) or local_fraction < 0.0 or local_fraction > 1.0) return TrainerError.InvalidReductionWeight;
-        const scale = try checkedF32ToF16(local_fraction);
-        const kinds = [_]accel.WeightKind{ .weights_s, .weights_t, .velocity_s, .velocity_t };
-
-        var layer_index: usize = 0;
-        while (layer_index < self.num_layers) : (layer_index += 1) {
-            for (kinds) |kind| {
-                try self.accelerator.scaleLayerMatrix(layer_index, kind, scale);
-            }
-        }
-        try self.accelerator.sync();
-
-        layer_index = 0;
-        while (layer_index < self.num_layers) : (layer_index += 1) {
-            for (kinds) |kind| {
-                const buffer = try self.accelerator.getLayerDevicePtr(layer_index, kind);
-                try self.coordinator.allReduceFloat16(buffer.ptr, buffer.ptr, buffer.count);
-            }
-        }
-        try self.coordinator.synchronize();
-    }
-
-    fn updateSourceFromInputDelta(
+    fn accumulateEmbeddingGradientsFromDelta(
         self: *DistributedTrainerFuthark,
         flat_input_tokens: []const u32,
         real_sequence_lengths: []const usize,
         input_delta: *FutharkArray3DF16,
-        local_fraction: f32,
-        learning_rate: f16,
     ) !void {
         if (self.gpu_embedding == null or flat_input_tokens.len == 0) return;
         const embedding = &self.gpu_embedding.?;
@@ -1920,17 +2164,6 @@ pub const DistributedTrainerFuthark = struct {
             input_delta,
             clip_norm,
         );
-        try self.reduceEmbeddingGradientInPlace(embedding, local_fraction);
-        try embedding.applyUpdate(learning_rate);
-
-        if (self.config.spectral_iterations > 0) {
-            const embedding_size = std.math.mul(usize, embedding.vocab_size, embedding.dim) catch return TrainerError.ValueOverflow;
-            const spectral_stride: u64 = if (embedding_size > 10_000_000) 100 else 10;
-            const completed_step = std.math.add(u64, self.global_step, 1) catch return TrainerError.ValueOverflow;
-            if (completed_step % spectral_stride == 0) {
-                try self.applyEmbeddingSpectralNormalization();
-            }
-        }
     }
 
     fn trainPreparedStepFuthark(
@@ -1940,6 +2173,8 @@ pub const DistributedTrainerFuthark = struct {
         next_prepared: *?PreparedBatch,
     ) !StepResult {
         next_prepared.* = null;
+        try self.ensureCommBridgeStarted();
+        try self.waitCommIdleAbsorb();
         const global_active_samples = try self.allReduceSumU64(prepared.local_active_samples);
         if (global_active_samples == 0) {
             if (next_batch) |batch| next_prepared.* = try self.prepareBatch(batch);
@@ -2065,7 +2300,7 @@ pub const DistributedTrainerFuthark = struct {
             break :blk value;
         };
         const clamped_reconstruction_alpha = @max(@as(f32, 0.0), @min(@as(f32, 1.0), effective_reconstruction_alpha));
-        const reconstruction_alpha_f16 = try checkedF32ToF16(clamped_reconstruction_alpha);
+        _ = try checkedF32ToF16(clamped_reconstruction_alpha);
 
         var preparation_task: ?BatchPreparationTask = if (next_batch) |batch|
             BatchPreparationTask{ .trainer = self, .batch = batch }
@@ -2082,16 +2317,20 @@ pub const DistributedTrainerFuthark = struct {
             }
         }
 
-        var training_result = try self.accelerator.trainingStep(
+        var fused_result = try self.accelerator.fusedTrainingStep(
             &tensors.inputs,
             &tensors.targets,
             prepared.real_sequence_lengths,
-            learning_rate,
-            momentum,
-            reconstruction_alpha_f16,
-            @as(f16, 1.0),
+            @floatCast(learning_rate),
+            @floatCast(momentum),
+            self.config.fisher_gamma,
+            self.config.fisher_epsilon,
+            clamped_reconstruction_alpha,
+            @as(f32, 1.0),
+            self.config.logdet_weight,
         );
-        defer training_result.input_delta.free(&self.accelerator.ctx);
+        var fused_result_committed = false;
+        defer if (!fused_result_committed) fused_result.deinit(&self.accelerator.ctx);
 
         var next_prepare_error: ?anyerror = null;
         if (preparation_thread) |thread| {
@@ -2105,18 +2344,24 @@ pub const DistributedTrainerFuthark = struct {
         }
 
         const step_backward_ns = std.time.nanoTimestamp() - step_t0_ns;
-        if (report_progress) std.debug.print("[Rank 0] Step {d} RSF/OFTB backward queued dt={d}ms\n", .{ completed_step, @divTrunc(step_backward_ns, 1_000_000) });
+        if (report_progress) std.debug.print("[Rank 0] Step {d} RSF/OFTB fused SMR backward + SFD update queued dt={d}ms\n", .{ completed_step, @divTrunc(step_backward_ns, 1_000_000) });
 
-        try self.updateSourceFromInputDelta(
+        try self.accumulateEmbeddingGradientsFromDelta(
             prepared.flat_input_tokens,
             prepared.real_sequence_lengths,
-            &training_result.input_delta,
-            local_fraction,
-            learning_rate,
+            &fused_result.input_delta,
         );
-        try self.reduceLayerStateInPlace(local_fraction);
 
-        if (report_progress) std.debug.print("[Rank 0] Step {d} parameter reduction complete\n", .{completed_step});
+        var apply_spectral = false;
+        if (self.gpu_embedding) |emb| {
+            if (self.config.spectral_iterations > 0) {
+                const embedding_size = std.math.mul(usize, emb.vocab_size, emb.dim) catch return TrainerError.ValueOverflow;
+                const spectral_stride: u64 = if (embedding_size > 10_000_000) 100 else 10;
+                if (completed_step % spectral_stride == 0) apply_spectral = true;
+            }
+        }
+
+        if (report_progress) std.debug.print("[Rank 0] Step {d} gradients accumulated, enqueueing async comm job\n", .{completed_step});
 
         if (self.shouldRunRelationalPass()) {
             if (self.coordinator.isRoot()) std.debug.print("[Rank 0] Step {d} relational pass start\n", .{completed_step});
@@ -2126,37 +2371,36 @@ pub const DistributedTrainerFuthark = struct {
             if (self.coordinator.isRoot()) std.debug.print("[Rank 0] Step {d} relational pass complete\n", .{completed_step});
         }
 
-        const local_loss: f32 = @floatCast(training_result.loss);
-        if (!std.math.isFinite(local_loss)) return TrainerError.InvalidLoss;
-        const local_reconstruction_loss_raw: f32 = @floatCast(training_result.reconstruction_loss);
-        const local_reconstruction_loss: f32 = if (std.math.isFinite(local_reconstruction_loss_raw)) local_reconstruction_loss_raw else 0.0;
+        const bridge = self.comm_bridge orelse return TrainerError.CommBridgeUnavailable;
+        const local_step_increment: u64 = if (prepared.local_token_count > 0) 1 else 0;
+        try bridge.enqueueStep(StepCommJob{
+            .step = completed_step,
+            .local_fraction = local_fraction,
+            .learning_rate = @floatCast(learning_rate),
+            .momentum_beta = self.momentum,
+            .fisher_gamma = self.config.fisher_gamma,
+            .fisher_epsilon = self.config.fisher_epsilon,
+            .apply_embedding_update = self.gpu_embedding != null and prepared.flat_input_tokens.len > 0,
+            .apply_spectral = apply_spectral,
+            .local_step_increment = local_step_increment,
+            .fused = fused_result,
+        });
+        fused_result_committed = true;
 
-        var reduced_pair = [2]f32{
-            local_loss * local_fraction,
-            local_reconstruction_loss * local_fraction,
-        };
-        var reduced_loss = local_loss;
-        var reduced_reconstruction_loss = local_reconstruction_loss;
-        if (self.coordinator.world_size > 1) {
-            try self.allReduceFloat32Values(reduced_pair[0..]);
-            reduced_loss = reduced_pair[0];
-            reduced_reconstruction_loss = reduced_pair[1];
-        }
-        if (!std.math.isFinite(reduced_loss)) return TrainerError.InvalidLoss;
-        if (!std.math.isFinite(reduced_reconstruction_loss)) reduced_reconstruction_loss = 0.0;
-
-        const local_source_rms: f32 = if (self.gpu_embedding) |*embedding| embedding.sourceRootMeanSquare() catch 0.0 else 0.0;
+        const telemetry = self.last_step_telemetry;
+        if (!std.math.isFinite(telemetry.loss) or !std.math.isFinite(telemetry.reconstruction_loss)) return TrainerError.InvalidLoss;
 
         if (report_progress) std.debug.print(
-            "[Rank 0] Step {d} complete loss={d:.6} recon={d:.6} alpha={d:.4} src_rms={d:.6}\n",
-            .{ completed_step, reduced_loss, reduced_reconstruction_loss, clamped_reconstruction_alpha, local_source_rms },
+            "[Rank 0] Step {d} queued loss={d:.6} recon={d:.6} logdet={d:.6} alpha={d:.4} src_rms={d:.6}\n",
+            .{ completed_step, telemetry.loss, telemetry.reconstruction_loss, telemetry.logdet_mean, clamped_reconstruction_alpha, telemetry.source_rms },
         );
         if (next_prepare_error) |err| return err;
         return StepResult{
-            .loss = reduced_loss,
-            .reconstruction_loss = reduced_reconstruction_loss,
-            .source_rms = local_source_rms,
+            .loss = telemetry.loss,
+            .reconstruction_loss = telemetry.reconstruction_loss,
+            .source_rms = telemetry.source_rms,
             .sample_weight = @as(f64, @floatFromInt(prepared.local_token_count)),
+            .logdet_mean = telemetry.logdet_mean,
         };
     }
 
@@ -2347,15 +2591,10 @@ pub const DistributedTrainerFuthark = struct {
         return graph_ptr;
     }
 
-    /// Persist the root rank's already-synchronized model state.
-    ///
-    /// Checkpoint serialization is intentionally root-only.  Callers must use
-    /// a CPU-side stage rendezvous around this operation; using an NCCL
-    /// collective here would require every rank to enter this method and can
-    /// otherwise mismatch the next training collective.
     pub fn saveCheckpoint(self: *DistributedTrainerFuthark, path: []const u8) !void {
         if (!self.coordinator.isRoot()) return TrainerError.CheckpointSaveMustRunOnRoot;
 
+        try self.waitCommIdleAbsorb();
         try self.accelerator.sync();
 
         const tokenizer_tmp = try self.makeTemporaryPath(path, "tokenizer");
@@ -2522,6 +2761,7 @@ pub const DistributedTrainerFuthark = struct {
     }
 
     pub fn loadCheckpoint(self: *DistributedTrainerFuthark, path: []const u8) !void {
+        try self.waitCommIdleAbsorb();
         const raw_data = blk: {
             const file = try openReadFile(path);
             defer file.close();
@@ -2921,7 +3161,6 @@ pub const DistributedTrainerFuthark = struct {
         std.debug.print("Checkpoint loaded from {s} at step {d}\n", .{ path, self.global_step });
     }
 
-
     fn ensureSpectralState(
         self: *DistributedTrainerFuthark,
         rows: usize,
@@ -3058,4 +3297,3 @@ pub const DistributedTrainerFuthark = struct {
         try self.signal_engine.propagateStep();
     }
 };
-
