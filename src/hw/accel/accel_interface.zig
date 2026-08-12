@@ -34,7 +34,21 @@ pub const WeightKind = enum {
     velocity_t,
 };
 
+pub const StackArrayKind = enum {
+    weights_s,
+    weights_t,
+    momentum_s,
+    momentum_t,
+    fisher_s,
+    fisher_t,
+};
+
 pub const DeviceBufferF16 = struct {
+    ptr: *anyopaque,
+    count: usize,
+};
+
+pub const DeviceBufferF32 = struct {
     ptr: *anyopaque,
     count: usize,
 };
@@ -42,6 +56,7 @@ pub const DeviceBufferF16 = struct {
 pub const FutharkContext = struct {
     ctx: ?*futhark.struct_futhark_context,
     cfg: ?*futhark.struct_futhark_context_config,
+    mutex: std.Thread.Mutex = .{},
 
     const Self = @This();
 
@@ -72,7 +87,7 @@ pub const FutharkContext = struct {
             return AccelError.FutharkSyncFailed;
         }
 
-        return Self{ .ctx = ctx, .cfg = cfg };
+        return Self{ .ctx = ctx, .cfg = cfg, .mutex = .{} };
     }
 
     pub fn deinit(self: *Self) void {
@@ -95,6 +110,12 @@ pub const FutharkContext = struct {
         if (futhark.futhark_context_sync(self.ctx) != 0) {
             return AccelError.FutharkSyncFailed;
         }
+    }
+
+    pub fn syncLocked(self: *Self) AccelError!void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.sync();
     }
 
     pub fn getDataPointer(self: *Self, array: *FutharkArray2DF16) AccelError!*anyopaque {
@@ -126,6 +147,54 @@ pub const FutharkContext = struct {
         if (array.arr == null) return AccelError.NullPointer;
 
         const raw_ptr = futhark.futhark_values_raw_f16_3d(self.ctx, array.arr);
+        if (raw_ptr == null) return AccelError.NullPointer;
+        return raw_ptr.?;
+    }
+
+    pub fn getDataPointerF32_1D(self: *Self, array: *FutharkArray1DF32) AccelError!*anyopaque {
+        if (self.ctx == null) return AccelError.NullPointer;
+        if (array.arr == null) return AccelError.NullPointer;
+        const raw_ptr = futhark.futhark_values_raw_f32_1d(self.ctx, array.arr);
+        if (raw_ptr == null) return AccelError.NullPointer;
+        return raw_ptr.?;
+    }
+
+    pub fn getDataPointerF32_2D(self: *Self, array: *FutharkArray2DF32) AccelError!*anyopaque {
+        if (self.ctx == null) return AccelError.NullPointer;
+        if (array.arr == null) return AccelError.NullPointer;
+        const raw_ptr = futhark.futhark_values_raw_f32_2d(self.ctx, array.arr);
+        if (raw_ptr == null) return AccelError.NullPointer;
+        return raw_ptr.?;
+    }
+
+    pub fn getDataPointerF32_3D(self: *Self, array: *FutharkArray3DF32) AccelError!*anyopaque {
+        if (self.ctx == null) return AccelError.NullPointer;
+        if (array.arr == null) return AccelError.NullPointer;
+        const raw_ptr = futhark.futhark_values_raw_f32_3d(self.ctx, array.arr);
+        if (raw_ptr == null) return AccelError.NullPointer;
+        return raw_ptr.?;
+    }
+
+    pub fn getDataPointer1DI64(self: *Self, array: *FutharkArray1DI64) AccelError!*anyopaque {
+        if (self.ctx == null) return AccelError.NullPointer;
+        if (array.arr == null) return AccelError.NullPointer;
+        const raw_ptr = futhark.futhark_values_raw_i64_1d(self.ctx, array.arr);
+        if (raw_ptr == null) return AccelError.NullPointer;
+        return raw_ptr.?;
+    }
+
+    pub fn getDataPointer1DU64(self: *Self, array: *FutharkArray1DU64) AccelError!*anyopaque {
+        if (self.ctx == null) return AccelError.NullPointer;
+        if (array.arr == null) return AccelError.NullPointer;
+        const raw_ptr = futhark.futhark_values_raw_u64_1d(self.ctx, array.arr);
+        if (raw_ptr == null) return AccelError.NullPointer;
+        return raw_ptr.?;
+    }
+
+    pub fn getDataPointer2DU64(self: *Self, array: *FutharkArray2DU64) AccelError!*anyopaque {
+        if (self.ctx == null) return AccelError.NullPointer;
+        if (array.arr == null) return AccelError.NullPointer;
+        const raw_ptr = futhark.futhark_values_raw_u64_2d(self.ctx, array.arr);
         if (raw_ptr == null) return AccelError.NullPointer;
         return raw_ptr.?;
     }
@@ -383,6 +452,18 @@ pub const FutharkArray2DF16 = struct {
 
         return result;
     }
+
+    pub fn valuesFlat(self: *const Self, ctx: *FutharkContext, allocator: std.mem.Allocator) AccelError![]f16 {
+        if (ctx.ctx == null) return AccelError.NullPointer;
+        if (self.arr == null) return AccelError.NullPointer;
+        const total = std.math.mul(usize, self.rows, self.cols) catch return AccelError.InvalidDimensions;
+        if (total == 0) return AccelError.InvalidDimensions;
+        const buf = allocator.alloc(f16, total) catch return AccelError.AllocationFailed;
+        errdefer allocator.free(buf);
+        if (futhark.futhark_values_f16_2d(ctx.ctx, self.arr, @ptrCast(buf.ptr)) != 0) return AccelError.FutharkValuesFailed;
+        if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+        return buf;
+    }
 };
 
 pub const FutharkArray3DF16 = struct {
@@ -415,6 +496,19 @@ pub const FutharkArray3DF16 = struct {
         const first = std.math.mul(usize, self.dim0, self.dim1) catch return AccelError.InvalidDimensions;
         const count = std.math.mul(usize, first, self.dim2) catch return AccelError.InvalidDimensions;
         return .{ .ptr = try ctx.getDataPointer3D(self), .count = count };
+    }
+
+    pub fn valuesFlat(self: *const Self, ctx: *FutharkContext, allocator: std.mem.Allocator) AccelError![]f16 {
+        if (ctx.ctx == null) return AccelError.NullPointer;
+        if (self.arr == null) return AccelError.NullPointer;
+        const d01 = std.math.mul(usize, self.dim0, self.dim1) catch return AccelError.InvalidDimensions;
+        const total = std.math.mul(usize, d01, self.dim2) catch return AccelError.InvalidDimensions;
+        if (total == 0) return AccelError.InvalidDimensions;
+        const buf = allocator.alloc(f16, total) catch return AccelError.AllocationFailed;
+        errdefer allocator.free(buf);
+        if (futhark.futhark_values_f16_3d(ctx.ctx, self.arr, @ptrCast(buf.ptr)) != 0) return AccelError.FutharkValuesFailed;
+        if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+        return buf;
     }
 
     pub fn free(self: *Self, ctx: *FutharkContext) void {
@@ -468,7 +562,7 @@ pub const FutharkArray2DF32 = struct {
 
     pub fn free(self: *Self, ctx: *FutharkContext) void {
         if (self.arr) |arr| {
-            futhark.futhark_free_f32_2d(ctx.ctx, arr);
+            _ = futhark.futhark_free_f32_2d(ctx.ctx, arr);
             self.arr = null;
             self.rows = 0;
             self.cols = 0;
@@ -485,6 +579,75 @@ pub const FutharkArray2DF32 = struct {
             return AccelError.FutharkValuesFailed;
         }
         return tensor;
+    }
+
+    pub fn deviceBuffer(self: *Self, ctx: *FutharkContext) AccelError!DeviceBufferF32 {
+        const total = std.math.mul(usize, self.rows, self.cols) catch return AccelError.InvalidDimensions;
+        if (total == 0) return AccelError.InvalidDimensions;
+        return .{ .ptr = try ctx.getDataPointerF32_2D(self), .count = total };
+    }
+};
+
+pub const FutharkArray3DF32 = struct {
+    arr: ?*futhark.struct_futhark_f32_3d,
+    dim0: usize,
+    dim1: usize,
+    dim2: usize,
+
+    const Self = @This();
+
+    pub fn newFromFlat(ctx: *FutharkContext, data: []const f32, d0: usize, d1: usize, d2: usize) AccelError!Self {
+        if (ctx.ctx == null) return AccelError.NullPointer;
+        if (d0 == 0 or d1 == 0 or d2 == 0) return AccelError.InvalidDimensions;
+        const d01 = std.math.mul(usize, d0, d1) catch return AccelError.InvalidDimensions;
+        const total = std.math.mul(usize, d01, d2) catch return AccelError.InvalidDimensions;
+        if (data.len != total) return AccelError.InvalidDimensions;
+        const arr = futhark.futhark_new_f32_3d(ctx.ctx, data.ptr, @intCast(d0), @intCast(d1), @intCast(d2));
+        if (arr == null) return AccelError.FutharkArrayNewFailed;
+        return Self{ .arr = arr, .dim0 = d0, .dim1 = d1, .dim2 = d2 };
+    }
+
+    pub fn newZeros(ctx: *FutharkContext, d0: usize, d1: usize, d2: usize, allocator: std.mem.Allocator) AccelError!Self {
+        if (ctx.ctx == null) return AccelError.NullPointer;
+        if (d0 == 0 or d1 == 0 or d2 == 0) return AccelError.InvalidDimensions;
+        const d01 = std.math.mul(usize, d0, d1) catch return AccelError.AllocationFailed;
+        const total = std.math.mul(usize, d01, d2) catch return AccelError.AllocationFailed;
+        const zeros = allocator.alloc(f32, total) catch return AccelError.AllocationFailed;
+        defer allocator.free(zeros);
+        @memset(zeros, 0);
+        const arr = futhark.futhark_new_f32_3d(ctx.ctx, zeros.ptr, @intCast(d0), @intCast(d1), @intCast(d2));
+        if (arr == null) return AccelError.FutharkArrayNewFailed;
+        return Self{ .arr = arr, .dim0 = d0, .dim1 = d1, .dim2 = d2 };
+    }
+
+    pub fn free(self: *Self, ctx: *FutharkContext) void {
+        if (self.arr) |arr| {
+            _ = futhark.futhark_free_f32_3d(ctx.ctx, arr);
+            self.arr = null;
+            self.dim0 = 0;
+            self.dim1 = 0;
+            self.dim2 = 0;
+        }
+    }
+
+    pub fn valuesFlat(self: *const Self, ctx: *FutharkContext, allocator: std.mem.Allocator) AccelError![]f32 {
+        if (ctx.ctx == null) return AccelError.NullPointer;
+        if (self.arr == null) return AccelError.NullPointer;
+        const d01 = std.math.mul(usize, self.dim0, self.dim1) catch return AccelError.InvalidDimensions;
+        const total = std.math.mul(usize, d01, self.dim2) catch return AccelError.InvalidDimensions;
+        if (total == 0) return AccelError.InvalidDimensions;
+        const buf = allocator.alloc(f32, total) catch return AccelError.AllocationFailed;
+        errdefer allocator.free(buf);
+        if (futhark.futhark_values_f32_3d(ctx.ctx, self.arr, buf.ptr) != 0) return AccelError.FutharkValuesFailed;
+        if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+        return buf;
+    }
+
+    pub fn deviceBuffer(self: *Self, ctx: *FutharkContext) AccelError!DeviceBufferF32 {
+        if (self.dim0 == 0 or self.dim1 == 0 or self.dim2 == 0) return AccelError.InvalidDimensions;
+        const d01 = std.math.mul(usize, self.dim0, self.dim1) catch return AccelError.InvalidDimensions;
+        const total = std.math.mul(usize, d01, self.dim2) catch return AccelError.InvalidDimensions;
+        return .{ .ptr = try ctx.getDataPointerF32_3D(self), .count = total };
     }
 };
 
@@ -506,7 +669,7 @@ pub const FutharkArray1DF32 = struct {
 
     pub fn free(self: *Self, ctx: *FutharkContext) void {
         if (self.arr) |arr| {
-            futhark.futhark_free_f32_1d(ctx.ctx, arr);
+            _ = futhark.futhark_free_f32_1d(ctx.ctx, arr);
             self.arr = null;
             self.len = 0;
         }
@@ -542,6 +705,90 @@ pub const FutharkArray1DF32 = struct {
         if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
         return buf;
     }
+
+    pub fn deviceBuffer(self: *Self, ctx: *FutharkContext) AccelError!DeviceBufferF32 {
+        if (self.len == 0) return AccelError.InvalidDimensions;
+        return .{ .ptr = try ctx.getDataPointerF32_1D(self), .count = self.len };
+    }
+};
+
+pub const FutharkArray1DU64 = struct {
+    arr: ?*futhark.struct_futhark_u64_1d,
+    len: usize,
+
+    const Self = @This();
+
+    pub fn newFromSlice(ctx: *FutharkContext, data: []const u64) AccelError!Self {
+        if (ctx.ctx == null) return AccelError.NullPointer;
+        if (data.len == 0) return AccelError.InvalidDimensions;
+        const arr = futhark.futhark_new_u64_1d(ctx.ctx, data.ptr, @intCast(data.len));
+        if (arr == null) return AccelError.FutharkArrayNewFailed;
+        return Self{ .arr = arr, .len = data.len };
+    }
+
+    pub fn valuesSlice(self: *FutharkArray1DU64, ctx: *FutharkContext, allocator: std.mem.Allocator) AccelError![]u64 {
+        if (ctx.ctx == null) return AccelError.NullPointer;
+        if (self.arr == null) return AccelError.NullPointer;
+        if (self.len == 0) return AccelError.InvalidDimensions;
+        const buf = allocator.alloc(u64, self.len) catch return AccelError.AllocationFailed;
+        errdefer allocator.free(buf);
+        if (futhark.futhark_values_u64_1d(ctx.ctx, self.arr, buf.ptr) != 0) return AccelError.FutharkValuesFailed;
+        if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+        return buf;
+    }
+
+    pub fn free(self: *Self, ctx: *FutharkContext) void {
+        if (self.arr) |arr| {
+            _ = futhark.futhark_free_u64_1d(ctx.ctx, arr);
+            self.arr = null;
+            self.len = 0;
+        }
+    }
+};
+
+pub const FutharkArray2DU64 = struct {
+    arr: ?*futhark.struct_futhark_u64_2d,
+    rows: usize,
+    cols: usize,
+
+    const Self = @This();
+
+    pub fn newFromFlat(ctx: *FutharkContext, data: []const u64, rows: usize, cols: usize) AccelError!Self {
+        if (ctx.ctx == null) return AccelError.NullPointer;
+        if (rows == 0 or cols == 0) return AccelError.InvalidDimensions;
+        const total = std.math.mul(usize, rows, cols) catch return AccelError.InvalidDimensions;
+        if (data.len != total) return AccelError.InvalidDimensions;
+        const arr = futhark.futhark_new_u64_2d(ctx.ctx, data.ptr, @intCast(rows), @intCast(cols));
+        if (arr == null) return AccelError.FutharkArrayNewFailed;
+        return Self{ .arr = arr, .rows = rows, .cols = cols };
+    }
+
+    pub fn valuesFlat(self: *const Self, ctx: *FutharkContext, allocator: std.mem.Allocator) AccelError![]u64 {
+        if (ctx.ctx == null) return AccelError.NullPointer;
+        if (self.arr == null) return AccelError.NullPointer;
+        const total = std.math.mul(usize, self.rows, self.cols) catch return AccelError.InvalidDimensions;
+        if (total == 0) return AccelError.InvalidDimensions;
+        const buf = allocator.alloc(u64, total) catch return AccelError.AllocationFailed;
+        errdefer allocator.free(buf);
+        if (futhark.futhark_values_u64_2d(ctx.ctx, self.arr, buf.ptr) != 0) return AccelError.FutharkValuesFailed;
+        if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+        return buf;
+    }
+
+    pub fn deviceBuffer(self: *Self, ctx: *FutharkContext) AccelError!DeviceBufferF16 {
+        const total = std.math.mul(usize, self.rows, self.cols) catch return AccelError.InvalidDimensions;
+        if (total == 0) return AccelError.InvalidDimensions;
+        return .{ .ptr = try ctx.getDataPointer2DU64(self), .count = total };
+    }
+
+    pub fn free(self: *Self, ctx: *FutharkContext) void {
+        if (self.arr) |arr| {
+            _ = futhark.futhark_free_u64_2d(ctx.ctx, arr);
+            self.arr = null;
+            self.rows = 0;
+            self.cols = 0;
+        }
+    }
 };
 
 pub const RSFLayer = struct {
@@ -564,6 +811,53 @@ pub const TrainingStepResult = struct {
     input_delta: FutharkArray3DF16,
 };
 
+pub const FusedStepScalars = struct {
+    loss: f32,
+    reconstruction_loss: f32,
+    logdet_mean: f32,
+};
+
+pub const FusedStepResult = struct {
+    input_delta: FutharkArray3DF16,
+    pending: ?*futhark.struct_futhark_opaque_tup10_fused_stack_step,
+    finalized: bool,
+    scalars: FusedStepScalars,
+
+    pub fn finalize(self: *FusedStepResult, ctx: *FutharkContext) AccelError!FusedStepScalars {
+        if (self.finalized) return self.scalars;
+        ctx.mutex.lock();
+        defer ctx.mutex.unlock();
+        const tup = self.pending orelse {
+            self.finalized = true;
+            return self.scalars;
+        };
+        if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+        var loss_out: f32 = 0.0;
+        var recon_out: f32 = 0.0;
+        var logdet_out: f32 = 0.0;
+        const p7 = futhark.futhark_project_opaque_tup10_arr3d_f16_arr3d_f16_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_7(ctx.ctx, &loss_out, tup);
+        const p8 = futhark.futhark_project_opaque_tup10_arr3d_f16_arr3d_f16_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_8(ctx.ctx, &recon_out, tup);
+        const p9 = futhark.futhark_project_opaque_tup10_arr3d_f16_arr3d_f16_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_9(ctx.ctx, &logdet_out, tup);
+        _ = futhark.futhark_free_opaque_tup10_arr3d_f16_arr3d_f16_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32(ctx.ctx, tup);
+        self.pending = null;
+        if (p7 != 0 or p8 != 0 or p9 != 0) return AccelError.FutharkTrainingStepFailed;
+        if (!std.math.isFinite(loss_out) or !std.math.isFinite(recon_out) or !std.math.isFinite(logdet_out)) return AccelError.FutharkTrainingStepFailed;
+        self.scalars = .{ .loss = loss_out, .reconstruction_loss = recon_out, .logdet_mean = logdet_out };
+        self.finalized = true;
+        return self.scalars;
+    }
+
+    pub fn deinit(self: *FusedStepResult, ctx: *FutharkContext) void {
+        self.input_delta.free(ctx);
+        if (self.pending) |tup| {
+            ctx.mutex.lock();
+            defer ctx.mutex.unlock();
+            _ = futhark.futhark_free_opaque_tup10_arr3d_f16_arr3d_f16_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32(ctx.ctx, tup);
+            self.pending = null;
+        }
+    }
+};
+
 pub const RSFAccelerator = struct {
     ctx: FutharkContext,
     layers: []RSFLayer,
@@ -580,6 +874,14 @@ pub const RSFAccelerator = struct {
     scratch_token_cap: usize = 0,
     scratch_positions_buf: []i64 = &[_]i64{},
     scratch_positions_cap: usize = 0,
+    stack_weights_s: ?FutharkArray3DF16 = null,
+    stack_weights_t: ?FutharkArray3DF16 = null,
+    stack_momentum_s: ?FutharkArray3DF32 = null,
+    stack_momentum_t: ?FutharkArray3DF32 = null,
+    stack_fisher_s: ?FutharkArray3DF32 = null,
+    stack_fisher_t: ?FutharkArray3DF32 = null,
+    stack_valid: bool = false,
+    layers_mirror_valid: bool = true,
 
     const Self = @This();
 
@@ -715,6 +1017,7 @@ pub const RSFAccelerator = struct {
             self.allocator.free(self.scratch_lengths_buf);
             self.scratch_lengths_buf = &[_]i64{};
         }
+        self.freeStackArrays();
 
         var i: usize = self.layers.len;
         while (i > 0) {
@@ -726,11 +1029,174 @@ pub const RSFAccelerator = struct {
         self.initialized = false;
     }
 
+    fn freeStackArrays(self: *Self) void {
+        if (self.stack_fisher_t) |*a| a.free(&self.ctx);
+        if (self.stack_fisher_s) |*a| a.free(&self.ctx);
+        if (self.stack_momentum_t) |*a| a.free(&self.ctx);
+        if (self.stack_momentum_s) |*a| a.free(&self.ctx);
+        if (self.stack_weights_t) |*a| a.free(&self.ctx);
+        if (self.stack_weights_s) |*a| a.free(&self.ctx);
+        self.stack_fisher_t = null;
+        self.stack_fisher_s = null;
+        self.stack_momentum_t = null;
+        self.stack_momentum_s = null;
+        self.stack_weights_t = null;
+        self.stack_weights_s = null;
+        self.stack_valid = false;
+    }
+
+    fn markStackDirty(self: *Self) void {
+        self.stack_valid = false;
+    }
+
+    pub fn numLayers(self: *const Self) usize {
+        return self.num_layers;
+    }
+
+    pub fn layerPtr(self: *Self, layer_idx: usize) AccelError!*RSFLayer {
+        if (!self.initialized) return AccelError.NullPointer;
+        if (layer_idx >= self.layers.len) return AccelError.InvalidDimensions;
+        return &self.layers[layer_idx];
+    }
+
+    fn reallocLockedArray2DF32(self: *Self, slot: *?FutharkArray3DF32, data: []const f32, l: usize, h: usize, e: usize) AccelError!void {
+        if (slot.*) |*old| old.free(&self.ctx);
+        slot.* = try FutharkArray3DF32.newFromFlat(&self.ctx, data, l, h, e);
+    }
+
+    pub fn ensureStackPacked(self: *Self) AccelError!void {
+        if (self.stack_valid) {
+            if (self.stack_weights_s != null and self.stack_weights_t != null and
+                self.stack_momentum_s != null and self.stack_momentum_t != null and
+                self.stack_fisher_s != null and self.stack_fisher_t != null) return;
+        }
+        const l_count = self.layers.len;
+        const half = self.model_dim / 2;
+        const cols = half + 1;
+        const per_layer = std.math.mul(usize, half, cols) catch return AccelError.InvalidDimensions;
+        const total = std.math.mul(usize, l_count, per_layer) catch return AccelError.InvalidDimensions;
+
+        const ws_flat = self.allocator.alloc(f16, total) catch return AccelError.AllocationFailed;
+        defer self.allocator.free(ws_flat);
+        const wt_flat = self.allocator.alloc(f16, total) catch return AccelError.AllocationFailed;
+        defer self.allocator.free(wt_flat);
+        const zeros_f32 = self.allocator.alloc(f32, total) catch return AccelError.AllocationFailed;
+        defer self.allocator.free(zeros_f32);
+        @memset(zeros_f32, 0);
+
+        var li: usize = 0;
+        while (li < l_count) : (li += 1) {
+            const layer = &self.layers[li];
+            const ws = layer.weights_s.valuesFlat(&self.ctx, self.allocator) catch return AccelError.FutharkValuesFailed;
+            defer self.allocator.free(ws);
+            if (ws.len != per_layer) return AccelError.InvalidDimensions;
+            @memcpy(ws_flat[li * per_layer .. (li + 1) * per_layer], ws);
+            const wt = layer.weights_t.valuesFlat(&self.ctx, self.allocator) catch return AccelError.FutharkValuesFailed;
+            defer self.allocator.free(wt);
+            if (wt.len != per_layer) return AccelError.InvalidDimensions;
+            @memcpy(wt_flat[li * per_layer .. (li + 1) * per_layer], wt);
+        }
+
+        if (self.stack_weights_s) |*old| old.free(&self.ctx);
+        self.stack_weights_s = try FutharkArray3DF16.newFromFlat(&self.ctx, ws_flat, l_count, half, cols);
+        if (self.stack_weights_t) |*old| old.free(&self.ctx);
+        self.stack_weights_t = try FutharkArray3DF16.newFromFlat(&self.ctx, wt_flat, l_count, half, cols);
+        try self.reallocLockedArray2DF32(&self.stack_momentum_s, zeros_f32, l_count, half, cols);
+        try self.reallocLockedArray2DF32(&self.stack_momentum_t, zeros_f32, l_count, half, cols);
+        try self.reallocLockedArray2DF32(&self.stack_fisher_s, zeros_f32, l_count, half, cols);
+        try self.reallocLockedArray2DF32(&self.stack_fisher_t, zeros_f32, l_count, half, cols);
+        self.stack_valid = true;
+        self.layers_mirror_valid = true;
+    }
+
+    fn assignLayerWeightsDirect(self: *Self, layer_idx: usize, is_s: bool, data: []const f16, rows: usize, cols: usize) AccelError!void {
+        const layer = try self.layerPtr(layer_idx);
+        if (is_s) {
+            layer.weights_s.free(&self.ctx);
+            layer.weights_s = try FutharkArray2DF16.newFromFlat(&self.ctx, data, rows, cols);
+        } else {
+            layer.weights_t.free(&self.ctx);
+            layer.weights_t = try FutharkArray2DF16.newFromFlat(&self.ctx, data, rows, cols);
+        }
+    }
+
+    pub fn syncLayersFromStack(self: *Self) AccelError!void {
+        if (!self.stack_valid) return;
+        if (self.layers_mirror_valid) return;
+        const half = self.model_dim / 2;
+        const cols = half + 1;
+        const per_layer = std.math.mul(usize, half, cols) catch return AccelError.InvalidDimensions;
+        const l_count = self.layers.len;
+        const total = std.math.mul(usize, l_count, per_layer) catch return AccelError.InvalidDimensions;
+
+        if (self.stack_weights_s) |*sws| {
+            const flat = try sws.valuesFlat(&self.ctx, self.allocator);
+            defer self.allocator.free(flat);
+            if (flat.len != total) return AccelError.InvalidDimensions;
+            var li: usize = 0;
+            while (li < l_count) : (li += 1) {
+                try self.assignLayerWeightsDirect(li, true, flat[li * per_layer .. (li + 1) * per_layer], half, cols);
+            }
+        }
+        if (self.stack_weights_t) |*swt| {
+            const flat = try swt.valuesFlat(&self.ctx, self.allocator);
+            defer self.allocator.free(flat);
+            if (flat.len != total) return AccelError.InvalidDimensions;
+            var li: usize = 0;
+            while (li < l_count) : (li += 1) {
+                try self.assignLayerWeightsDirect(li, false, flat[li * per_layer .. (li + 1) * per_layer], half, cols);
+            }
+        }
+        self.layers_mirror_valid = true;
+    }
+
+    pub fn getStackDevicePtr(self: *Self, kind: StackArrayKind) AccelError!DeviceBufferF16 {
+        if (!self.initialized) return AccelError.NullPointer;
+        try self.ensureStackPacked();
+        switch (kind) {
+            .weights_s => {
+                if (self.stack_weights_s) |*s| return s.deviceBuffer(&self.ctx);
+                return AccelError.NullPointer;
+            },
+            .weights_t => {
+                if (self.stack_weights_t) |*s| return s.deviceBuffer(&self.ctx);
+                return AccelError.NullPointer;
+            },
+            else => return AccelError.InvalidDimensions,
+        }
+    }
+
+    pub fn getStackDevicePtrF32(self: *Self, kind: StackArrayKind) AccelError!DeviceBufferF32 {
+        if (!self.initialized) return AccelError.NullPointer;
+        try self.ensureStackPacked();
+        switch (kind) {
+            .momentum_s => {
+                if (self.stack_momentum_s) |*s| return s.deviceBuffer(&self.ctx);
+                return AccelError.NullPointer;
+            },
+            .momentum_t => {
+                if (self.stack_momentum_t) |*s| return s.deviceBuffer(&self.ctx);
+                return AccelError.NullPointer;
+            },
+            .fisher_s => {
+                if (self.stack_fisher_s) |*s| return s.deviceBuffer(&self.ctx);
+                return AccelError.NullPointer;
+            },
+            .fisher_t => {
+                if (self.stack_fisher_t) |*s| return s.deviceBuffer(&self.ctx);
+                return AccelError.NullPointer;
+            },
+            else => return AccelError.InvalidDimensions,
+        }
+    }
+
     pub fn forward(self: *Self, input: *FutharkArray2DF16) AccelError!FutharkArray2DF16 {
         if (!self.initialized) return AccelError.NullPointer;
         if (self.ctx.ctx == null) return AccelError.NullPointer;
         if (input.arr == null) return AccelError.NullPointer;
         if (self.layers.len == 0) return AccelError.NullPointer;
+
+        try self.syncLayersFromStack();
 
         const clip_min_bits: u16 = @bitCast(self.clip_min);
         const clip_max_bits: u16 = @bitCast(self.clip_max);
@@ -770,6 +1236,225 @@ pub const RSFAccelerator = struct {
         return FutharkArray2DF16{ .arr = current_arr, .rows = rows, .cols = cols };
     }
 
+    pub fn stackForward(self: *Self, inputs: *FutharkArray3DF16) AccelError!FutharkArray3DF16 {
+        if (!self.initialized) return AccelError.NullPointer;
+        if (self.ctx.ctx == null) return AccelError.NullPointer;
+        if (inputs.arr == null) return AccelError.NullPointer;
+        if (inputs.dim2 != self.model_dim) return AccelError.InvalidDimensions;
+        try self.ensureStackPacked();
+
+        const sws = self.stack_weights_s orelse return AccelError.NullPointer;
+        const swt = self.stack_weights_t orelse return AccelError.NullPointer;
+        const clip_min_bits: u16 = @bitCast(self.clip_min);
+        const clip_max_bits: u16 = @bitCast(self.clip_max);
+
+        var out: ?*futhark.struct_futhark_f16_3d = null;
+        self.ctx.mutex.lock();
+        const rc = futhark.futhark_entry_rsf_stack_forward(
+            self.ctx.ctx,
+            &out,
+            inputs.arr,
+            sws.arr,
+            swt.arr,
+            clip_min_bits,
+            clip_max_bits,
+        );
+        self.ctx.mutex.unlock();
+        if (rc != 0 or out == null) {
+            if (out) |o| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, o);
+            return AccelError.FutharkForwardFailed;
+        }
+        return FutharkArray3DF16{ .arr = out, .dim0 = inputs.dim0, .dim1 = inputs.dim1, .dim2 = inputs.dim2 };
+    }
+
+    pub fn stackInverse(self: *Self, outputs: *FutharkArray3DF16) AccelError!FutharkArray3DF16 {
+        if (!self.initialized) return AccelError.NullPointer;
+        if (self.ctx.ctx == null) return AccelError.NullPointer;
+        if (outputs.arr == null) return AccelError.NullPointer;
+        if (outputs.dim2 != self.model_dim) return AccelError.InvalidDimensions;
+        try self.ensureStackPacked();
+
+        const sws = self.stack_weights_s orelse return AccelError.NullPointer;
+        const swt = self.stack_weights_t orelse return AccelError.NullPointer;
+        const clip_min_bits: u16 = @bitCast(self.clip_min);
+        const clip_max_bits: u16 = @bitCast(self.clip_max);
+
+        var out: ?*futhark.struct_futhark_f16_3d = null;
+        self.ctx.mutex.lock();
+        const rc = futhark.futhark_entry_rsf_stack_inverse(
+            self.ctx.ctx,
+            &out,
+            outputs.arr,
+            sws.arr,
+            swt.arr,
+            clip_min_bits,
+            clip_max_bits,
+        );
+        self.ctx.mutex.unlock();
+        if (rc != 0 or out == null) {
+            if (out) |o| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, o);
+            return AccelError.FutharkBackwardFailed;
+        }
+        return FutharkArray3DF16{ .arr = out, .dim0 = outputs.dim0, .dim1 = outputs.dim1, .dim2 = outputs.dim2 };
+    }
+
+    pub fn fusedTrainingStep(
+        self: *Self,
+        inputs: *FutharkArray3DF16,
+        targets: *FutharkArray3DF16,
+        sequence_lengths: []const usize,
+        learning_rate: f32,
+        momentum_beta: f32,
+        fisher_gamma: f32,
+        epsilon: f32,
+        reconstruction_alpha: f32,
+        forward_scale: f32,
+        logdet_weight: f32,
+    ) AccelError!FusedStepResult {
+        if (!self.initialized) return AccelError.NullPointer;
+        if (self.ctx.ctx == null) return AccelError.NullPointer;
+        if (inputs.arr == null or targets.arr == null) return AccelError.NullPointer;
+        if (inputs.dim0 != targets.dim0 or inputs.dim1 != targets.dim1 or inputs.dim2 != targets.dim2) return AccelError.InvalidDimensions;
+        if (inputs.dim2 != self.model_dim or sequence_lengths.len != inputs.dim0) return AccelError.InvalidDimensions;
+        if (!std.math.isFinite(learning_rate) or learning_rate < 0.0) return AccelError.InvalidDimensions;
+        if (!std.math.isFinite(momentum_beta) or !std.math.isFinite(fisher_gamma) or !std.math.isFinite(epsilon)) return AccelError.InvalidDimensions;
+        if (!std.math.isFinite(reconstruction_alpha) or !std.math.isFinite(forward_scale) or !std.math.isFinite(logdet_weight)) return AccelError.InvalidDimensions;
+
+        try self.ensureStackPacked();
+
+        const lengths_i64 = if (sequence_lengths.len <= self.scratch_lengths_cap) self.scratch_lengths_buf[0..sequence_lengths.len] else (self.allocator.alloc(i64, sequence_lengths.len) catch return AccelError.AllocationFailed);
+        defer if (sequence_lengths.len > self.scratch_lengths_cap) self.allocator.free(lengths_i64);
+        for (sequence_lengths, 0..) |length, index| {
+            if (length > inputs.dim1) return AccelError.InvalidDimensions;
+            lengths_i64[index] = @intCast(length);
+        }
+        var lengths_array = try FutharkArray1DI64.newFromSlice(&self.ctx, lengths_i64);
+        defer lengths_array.free(&self.ctx);
+
+        const sws = self.stack_weights_s orelse return AccelError.NullPointer;
+        const swt = self.stack_weights_t orelse return AccelError.NullPointer;
+        const sms = self.stack_momentum_s orelse return AccelError.NullPointer;
+        const smt = self.stack_momentum_t orelse return AccelError.NullPointer;
+        const sfs = self.stack_fisher_s orelse return AccelError.NullPointer;
+        const sft = self.stack_fisher_t orelse return AccelError.NullPointer;
+
+        const clip_min_f32: f32 = @floatCast(self.clip_min);
+        const clip_max_f32: f32 = @floatCast(self.clip_max);
+
+        var final_outputs: ?*futhark.struct_futhark_f16_3d = null;
+        var out_tup: ?*futhark.struct_futhark_opaque_tup10_fused_stack_step = null;
+
+        self.ctx.mutex.lock();
+        const fwd_rc = futhark.futhark_entry_rsf_stack_forward(
+            self.ctx.ctx,
+            &final_outputs,
+            inputs.arr,
+            sws.arr,
+            swt.arr,
+            @bitCast(self.clip_min),
+            @bitCast(self.clip_max),
+        );
+        if (fwd_rc != 0 or final_outputs == null) {
+            self.ctx.mutex.unlock();
+            if (final_outputs) |o| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, o);
+            return AccelError.FutharkForwardFailed;
+        }
+
+        const bwd_rc = futhark.futhark_entry_rsf_stack_backward_sfd_fused(
+            self.ctx.ctx,
+            &out_tup,
+            final_outputs,
+            targets.arr,
+            inputs.arr,
+            lengths_array.arr,
+            sws.arr,
+            swt.arr,
+            sms.arr,
+            smt.arr,
+            sfs.arr,
+            sft.arr,
+            learning_rate,
+            momentum_beta,
+            fisher_gamma,
+            epsilon,
+            clip_min_f32,
+            clip_max_f32,
+            reconstruction_alpha,
+            forward_scale,
+            logdet_weight,
+        );
+        self.ctx.mutex.unlock();
+        if (final_outputs) |o| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, o);
+        if (bwd_rc != 0 or out_tup == null) {
+            if (out_tup) |t| _ = futhark.futhark_free_opaque_tup10_arr3d_f16_arr3d_f16_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32(self.ctx.ctx, t);
+            const es = futhark.futhark_context_get_error(self.ctx.ctx);
+            if (es) |m| std.debug.print("[Futhark rsf_stack_backward_sfd_fused error] {s}\n", .{std.mem.span(m)});
+            return AccelError.FutharkTrainingStepFailed;
+        }
+
+        var new_ws: ?*futhark.struct_futhark_f16_3d = null;
+        var new_wt: ?*futhark.struct_futhark_f16_3d = null;
+        var new_ms: ?*futhark.struct_futhark_f32_3d = null;
+        var new_mt: ?*futhark.struct_futhark_f32_3d = null;
+        var new_fs: ?*futhark.struct_futhark_f32_3d = null;
+        var new_ft: ?*futhark.struct_futhark_f32_3d = null;
+        var delta: ?*futhark.struct_futhark_f16_3d = null;
+
+        self.ctx.mutex.lock();
+        const tup = out_tup.?;
+        const p0 = futhark.futhark_project_opaque_tup10_arr3d_f16_arr3d_f16_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_0(self.ctx.ctx, &new_ws, tup);
+        const p1 = futhark.futhark_project_opaque_tup10_arr3d_f16_arr3d_f16_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_1(self.ctx.ctx, &new_wt, tup);
+        const p2 = futhark.futhark_project_opaque_tup10_arr3d_f16_arr3d_f16_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_2(self.ctx.ctx, &new_ms, tup);
+        const p3 = futhark.futhark_project_opaque_tup10_arr3d_f16_arr3d_f16_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_3(self.ctx.ctx, &new_mt, tup);
+        const p4 = futhark.futhark_project_opaque_tup10_arr3d_f16_arr3d_f16_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_4(self.ctx.ctx, &new_fs, tup);
+        const p5 = futhark.futhark_project_opaque_tup10_arr3d_f16_arr3d_f16_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_5(self.ctx.ctx, &new_ft, tup);
+        const p6 = futhark.futhark_project_opaque_tup10_arr3d_f16_arr3d_f16_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32_6(self.ctx.ctx, &delta, tup);
+        self.ctx.mutex.unlock();
+
+        if (p0 != 0 or p1 != 0 or p2 != 0 or p3 != 0 or p4 != 0 or p5 != 0 or p6 != 0 or
+            new_ws == null or new_wt == null or new_ms == null or new_mt == null or
+            new_fs == null or new_ft == null or delta == null)
+        {
+            if (new_ws) |a| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, a);
+            if (new_wt) |a| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, a);
+            if (new_ms) |a| _ = futhark.futhark_free_f32_3d(self.ctx.ctx, a);
+            if (new_mt) |a| _ = futhark.futhark_free_f32_3d(self.ctx.ctx, a);
+            if (new_fs) |a| _ = futhark.futhark_free_f32_3d(self.ctx.ctx, a);
+            if (new_ft) |a| _ = futhark.futhark_free_f32_3d(self.ctx.ctx, a);
+            if (delta) |a| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, a);
+            _ = futhark.futhark_free_opaque_tup10_arr3d_f16_arr3d_f16_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f32_arr3d_f16_f32_f32_f32(self.ctx.ctx, tup);
+            return AccelError.FutharkTrainingStepFailed;
+        }
+
+        self.freeStackArraysKeepMomentum();
+        const half = self.model_dim / 2;
+        const cols = half + 1;
+        self.stack_weights_s = .{ .arr = new_ws, .dim0 = self.num_layers, .dim1 = half, .dim2 = cols };
+        self.stack_weights_t = .{ .arr = new_wt, .dim0 = self.num_layers, .dim1 = half, .dim2 = cols };
+        self.stack_momentum_s = .{ .arr = new_ms, .dim0 = self.num_layers, .dim1 = half, .dim2 = cols };
+        self.stack_momentum_t = .{ .arr = new_mt, .dim0 = self.num_layers, .dim1 = half, .dim2 = cols };
+        self.stack_fisher_s = .{ .arr = new_fs, .dim0 = self.num_layers, .dim1 = half, .dim2 = cols };
+        self.stack_fisher_t = .{ .arr = new_ft, .dim0 = self.num_layers, .dim1 = half, .dim2 = cols };
+        self.stack_valid = true;
+        self.layers_mirror_valid = false;
+
+        return FusedStepResult{
+            .input_delta = .{ .arr = delta, .dim0 = inputs.dim0, .dim1 = inputs.dim1, .dim2 = inputs.dim2 },
+            .pending = out_tup,
+            .finalized = false,
+            .scalars = .{ .loss = 0.0, .reconstruction_loss = 0.0, .logdet_mean = 0.0 },
+        };
+    }
+
+    fn freeStackArraysKeepMomentum(self: *Self) void {
+        if (self.stack_fisher_t) |*a| a.free(&self.ctx);
+        if (self.stack_fisher_s) |*a| a.free(&self.ctx);
+        if (self.stack_momentum_t) |*a| a.free(&self.ctx);
+        if (self.stack_momentum_s) |*a| a.free(&self.ctx);
+        if (self.stack_weights_t) |*a| a.free(&self.ctx);
+        if (self.stack_weights_s) |*a| a.free(&self.ctx);
+    }
+
     pub fn trainingStep(
         self: *Self,
         inputs: *FutharkArray3DF16,
@@ -786,6 +1471,8 @@ pub const RSFAccelerator = struct {
         if (self.layers.len == 0) return AccelError.NullPointer;
         if (inputs.dim0 != targets.dim0 or inputs.dim1 != targets.dim1 or inputs.dim2 != targets.dim2) return AccelError.InvalidDimensions;
         if (inputs.dim2 != self.model_dim or sequence_lengths.len != inputs.dim0) return AccelError.InvalidDimensions;
+
+        try self.syncLayersFromStack();
 
         const lengths_i64 = if (sequence_lengths.len <= self.scratch_lengths_cap) self.scratch_lengths_buf[0..sequence_lengths.len] else (self.allocator.alloc(i64, sequence_lengths.len) catch return AccelError.AllocationFailed);
         defer if (sequence_lengths.len > self.scratch_lengths_cap) self.allocator.free(lengths_i64);
@@ -1122,12 +1809,14 @@ pub const RSFAccelerator = struct {
         velocity.arr = new_v;
         _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old_w);
         _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old_v);
+        self.markStackDirty();
     }
 
     pub fn scaleWeights(self: *Self, scale_factor: f16) AccelError!void {
         if (!self.initialized) return AccelError.NullPointer;
         if (self.ctx.ctx == null) return AccelError.NullPointer;
         if (scale_factor == @as(f16, 0.0)) return AccelError.InvalidDimensions;
+        try self.syncLayersFromStack();
 
         const scale_bits: u16 = @bitCast(scale_factor);
         for (self.layers) |*layer| {
@@ -1161,21 +1850,12 @@ pub const RSFAccelerator = struct {
                 _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old);
             }
         }
+        self.markStackDirty();
     }
 
     pub fn sync(self: *Self) AccelError!void {
         if (!self.initialized) return AccelError.NullPointer;
         return self.ctx.sync();
-    }
-
-    pub fn numLayers(self: *const Self) usize {
-        return self.num_layers;
-    }
-
-    pub fn layerPtr(self: *Self, layer_idx: usize) AccelError!*RSFLayer {
-        if (!self.initialized) return AccelError.NullPointer;
-        if (layer_idx >= self.layers.len) return AccelError.InvalidDimensions;
-        return &self.layers[layer_idx];
     }
 
     pub fn setLayerWeightsS(self: *Self, layer_idx: usize, data: []const f16, rows: usize, cols: usize) AccelError!void {
@@ -1184,6 +1864,8 @@ pub const RSFAccelerator = struct {
         if (data.len != rows * cols) return AccelError.InvalidDimensions;
         layer.weights_s.free(&self.ctx);
         layer.weights_s = try FutharkArray2DF16.newFromFlat(&self.ctx, data, rows, cols);
+        self.markStackDirty();
+        self.layers_mirror_valid = true;
     }
 
     pub fn setLayerWeightsT(self: *Self, layer_idx: usize, data: []const f16, rows: usize, cols: usize) AccelError!void {
@@ -1192,6 +1874,8 @@ pub const RSFAccelerator = struct {
         if (data.len != rows * cols) return AccelError.InvalidDimensions;
         layer.weights_t.free(&self.ctx);
         layer.weights_t = try FutharkArray2DF16.newFromFlat(&self.ctx, data, rows, cols);
+        self.markStackDirty();
+        self.layers_mirror_valid = true;
     }
 
     pub fn setLayerVelocityS(self: *Self, layer_idx: usize, data: []const f16, rows: usize, cols: usize) AccelError!void {
@@ -1211,6 +1895,7 @@ pub const RSFAccelerator = struct {
     }
 
     pub fn readLayerWeightsFlat(self: *Self, layer_idx: usize, kind: WeightKind, allocator: std.mem.Allocator) AccelError![]f16 {
+        try self.syncLayersFromStack();
         const layer = try self.layerPtr(layer_idx);
         return switch (kind) {
             .weights_s => readMatFlat(self, &layer.weights_s, allocator),
@@ -1226,6 +1911,7 @@ pub const RSFAccelerator = struct {
         kind: WeightKind,
     ) AccelError!DeviceBufferF16 {
         if (!self.initialized) return AccelError.NullPointer;
+        try self.syncLayersFromStack();
         const layer = try self.layerPtr(layer_idx);
         const half = self.model_dim / 2;
         return switch (kind) {
@@ -1238,6 +1924,7 @@ pub const RSFAccelerator = struct {
 
     pub fn scaleLayerMatrix(self: *Self, layer_idx: usize, kind: WeightKind, scale_factor: f16) AccelError!void {
         if (!self.initialized or self.ctx.ctx == null) return AccelError.NullPointer;
+        try self.syncLayersFromStack();
         const scale_f32: f32 = @floatCast(scale_factor);
         if (!std.math.isFinite(scale_f32) or scale_f32 < 0.0) return AccelError.InvalidDimensions;
         const layer = try self.layerPtr(layer_idx);
@@ -1262,6 +1949,7 @@ pub const RSFAccelerator = struct {
         const old = matrix.arr;
         matrix.arr = scaled;
         _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old);
+        self.markStackDirty();
     }
 
     fn readMatFlat(self: *Self, mat: *FutharkArray2DF16, allocator: std.mem.Allocator) AccelError![]f16 {
@@ -1395,7 +2083,7 @@ pub const FutharkArray1DI64 = struct {
 
     pub fn free(self: *Self, ctx: *FutharkContext) void {
         if (self.arr) |arr| {
-            futhark.futhark_free_i64_1d(ctx.ctx, arr);
+            _ = futhark.futhark_free_i64_1d(ctx.ctx, arr);
             self.arr = null;
             self.len = 0;
         }
@@ -1416,6 +2104,8 @@ pub const EmbeddingAccelerator = struct {
     scratch_lengths_cap: usize = 0,
     scratch_positions_buf: []i64 = &[_]i64{},
     scratch_positions_cap: usize = 0,
+    momentum_state: ?FutharkArray2DF32 = null,
+    fisher_state: ?FutharkArray2DF32 = null,
 
     const Self = @This();
 
@@ -1470,6 +2160,10 @@ pub const EmbeddingAccelerator = struct {
 
     pub fn deinit(self: *Self) void {
         if (!self.initialized) return;
+        if (self.fisher_state) |*s| s.free(self.ctx);
+        if (self.momentum_state) |*s| s.free(self.ctx);
+        self.fisher_state = null;
+        self.momentum_state = null;
         self.grad_weight.free(self.ctx);
         self.weight.free(self.ctx);
         if (self.scratch_positions_buf.len > 0) self.allocator.free(self.scratch_positions_buf);
@@ -1667,6 +2361,15 @@ pub const EmbeddingAccelerator = struct {
         };
     }
 
+    pub fn getWeightDevicePtr(self: *Self) AccelError!DeviceBufferF16 {
+        if (!self.initialized or self.weight.arr == null) return AccelError.NullPointer;
+        const count = std.math.mul(usize, self.vocab_size, self.dim) catch return AccelError.InvalidDimensions;
+        return .{
+            .ptr = try self.ctx.getDataPointer(&self.weight),
+            .count = count,
+        };
+    }
+
     pub fn scaleGradient(self: *Self, scale_factor: f16) AccelError!void {
         if (!self.initialized or self.ctx.ctx == null or self.grad_weight.arr == null) return AccelError.NullPointer;
         const scale_f32: f32 = @floatCast(scale_factor);
@@ -1803,6 +2506,77 @@ pub const EmbeddingAccelerator = struct {
         _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old_g);
     }
 
+    pub fn ensureFisherState(self: *Self) AccelError!void {
+        if (!self.initialized) return AccelError.NullPointer;
+        if (self.momentum_state != null and self.fisher_state != null) return;
+        if (self.momentum_state == null) {
+            self.momentum_state = try FutharkArray2DF32.newZeros(self.ctx, self.vocab_size, self.dim, self.allocator);
+        }
+        if (self.fisher_state == null) {
+            self.fisher_state = try FutharkArray2DF32.newZeros(self.ctx, self.vocab_size, self.dim, self.allocator);
+        }
+    }
+
+    pub fn applyUpdateFusedSFD(
+        self: *Self,
+        learning_rate: f32,
+        momentum_beta: f32,
+        fisher_gamma: f32,
+        epsilon: f32,
+    ) AccelError!void {
+        if (!self.initialized or self.ctx.ctx == null) return AccelError.NullPointer;
+        if (!std.math.isFinite(learning_rate) or learning_rate < 0.0) return AccelError.InvalidDimensions;
+        if (!std.math.isFinite(momentum_beta) or !std.math.isFinite(fisher_gamma) or !std.math.isFinite(epsilon)) return AccelError.InvalidDimensions;
+        try self.ensureFisherState();
+        const ms = &(self.momentum_state orelse return AccelError.NullPointer);
+        const fs = &(self.fisher_state orelse return AccelError.NullPointer);
+
+        var out_tup: ?*futhark.struct_futhark_opaque_tup3_arr2d_f16_arr2d_f32_arr2d_f32 = null;
+        const rc = futhark.futhark_entry_embedding_update_sfd(
+            self.ctx.ctx,
+            &out_tup,
+            self.weight.arr,
+            self.grad_weight.arr,
+            ms.arr,
+            fs.arr,
+            learning_rate,
+            momentum_beta,
+            fisher_gamma,
+            epsilon,
+        );
+        if (rc != 0 or out_tup == null) {
+            if (out_tup) |tup| _ = futhark.futhark_free_opaque_tup3_arr2d_f16_arr2d_f32_arr2d_f32(self.ctx.ctx, tup);
+            return AccelError.FutharkSFDUpdateFailed;
+        }
+        var new_w: ?*futhark.struct_futhark_f16_2d = null;
+        var new_m: ?*futhark.struct_futhark_f32_2d = null;
+        var new_f: ?*futhark.struct_futhark_f32_2d = null;
+        const p0 = futhark.futhark_project_opaque_tup3_arr2d_f16_arr2d_f32_arr2d_f32_0(self.ctx.ctx, &new_w, out_tup);
+        const p1 = futhark.futhark_project_opaque_tup3_arr2d_f16_arr2d_f32_arr2d_f32_1(self.ctx.ctx, &new_m, out_tup);
+        const p2 = futhark.futhark_project_opaque_tup3_arr2d_f16_arr2d_f32_arr2d_f32_2(self.ctx.ctx, &new_f, out_tup);
+        _ = futhark.futhark_free_opaque_tup3_arr2d_f16_arr2d_f32_arr2d_f32(self.ctx.ctx, out_tup);
+        if (p0 != 0 or p1 != 0 or p2 != 0 or new_w == null or new_m == null or new_f == null) {
+            if (new_w) |a| _ = futhark.futhark_free_f16_2d(self.ctx.ctx, a);
+            if (new_m) |a| _ = futhark.futhark_free_f32_2d(self.ctx.ctx, a);
+            if (new_f) |a| _ = futhark.futhark_free_f32_2d(self.ctx.ctx, a);
+            return AccelError.FutharkSFDUpdateFailed;
+        }
+        const old_w = self.weight.arr;
+        self.weight.arr = new_w;
+        _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old_w);
+        const old_m = ms.arr;
+        ms.arr = new_m;
+        _ = futhark.futhark_free_f32_2d(self.ctx.ctx, old_m);
+        const old_f = fs.arr;
+        fs.arr = new_f;
+        _ = futhark.futhark_free_f32_2d(self.ctx.ctx, old_f);
+
+        const zeroed_grad = try FutharkArray2DF16.newZeros(self.ctx, self.vocab_size, self.dim, self.allocator);
+        const old_g = self.grad_weight.arr;
+        self.grad_weight.arr = zeroed_grad.arr;
+        _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old_g);
+    }
+
     pub fn sourceSumSquares(self: *Self) AccelError!f32 {
         if (!self.initialized) return AccelError.NullPointer;
         if (self.ctx.ctx == null) return AccelError.NullPointer;
@@ -1879,8 +2653,8 @@ pub const EmbeddingAccelerator = struct {
         _ = futhark.futhark_free_opaque_tup3_spectral(self.ctx.ctx, out_tup);
         if (p0 != 0 or new_weight == null or p1 != 0 or new_u == null or p2 != 0 or new_v == null) {
             if (new_weight) |w| _ = futhark.futhark_free_f16_2d(self.ctx.ctx, w);
-            if (new_u) |nu| futhark.futhark_free_f32_1d(self.ctx.ctx, nu);
-            if (new_v) |nv| futhark.futhark_free_f32_1d(self.ctx.ctx, nv);
+            if (new_u) |nu| _ = futhark.futhark_free_f32_1d(self.ctx.ctx, nu);
+            if (new_v) |nv| _ = futhark.futhark_free_f32_1d(self.ctx.ctx, nv);
             return AccelError.FutharkForwardFailed;
         }
         const old_w = self.weight.arr;
@@ -1888,10 +2662,10 @@ pub const EmbeddingAccelerator = struct {
         _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old_w);
         const old_u = u.arr;
         u.arr = new_u;
-        futhark.futhark_free_f32_1d(self.ctx.ctx, old_u);
+        _ = futhark.futhark_free_f32_1d(self.ctx.ctx, old_u);
         const old_v = v.arr;
         v.arr = new_v;
-        futhark.futhark_free_f32_1d(self.ctx.ctx, old_v);
+        _ = futhark.futhark_free_f32_1d(self.ctx.ctx, old_v);
     }
 
     pub fn readWeightFlat(self: *Self, allocator: std.mem.Allocator) AccelError![]f16 {
@@ -1914,40 +2688,6 @@ pub const EmbeddingAccelerator = struct {
         self.grad_weight.rows = zeroed.rows;
         self.grad_weight.cols = zeroed.cols;
         _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old);
-    }
-};
-
-pub const FutharkArray1DU64 = struct {
-    arr: ?*futhark.struct_futhark_u64_1d,
-    len: usize,
-
-    const Self = @This();
-
-    pub fn newFromSlice(ctx: *FutharkContext, data: []const u64) AccelError!Self {
-        if (ctx.ctx == null) return AccelError.NullPointer;
-        if (data.len == 0) return AccelError.InvalidDimensions;
-        const arr = futhark.futhark_new_u64_1d(ctx.ctx, data.ptr, @intCast(data.len));
-        if (arr == null) return AccelError.FutharkArrayNewFailed;
-        return Self{ .arr = arr, .len = data.len };
-    }
-
-    pub fn valuesSlice(self: *FutharkArray1DU64, ctx: *FutharkContext, allocator: std.mem.Allocator) AccelError![]u64 {
-        if (ctx.ctx == null) return AccelError.NullPointer;
-        if (self.arr == null) return AccelError.NullPointer;
-        if (self.len == 0) return AccelError.InvalidDimensions;
-        const buf = allocator.alloc(u64, self.len) catch return AccelError.AllocationFailed;
-        errdefer allocator.free(buf);
-        if (futhark.futhark_values_u64_1d(ctx.ctx, self.arr, buf.ptr) != 0) return AccelError.FutharkValuesFailed;
-        if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
-        return buf;
-    }
-
-    pub fn free(self: *Self, ctx: *FutharkContext) void {
-        if (self.arr) |arr| {
-            futhark.futhark_free_u64_1d(ctx.ctx, arr);
-            self.arr = null;
-            self.len = 0;
-        }
     }
 };
 
@@ -1974,7 +2714,58 @@ pub const GraphBatchEncodeResult = struct {
     }
 };
 
+pub const PackedBitmask = struct {
+    words: []u64,
+    num_nodes: usize,
+    words_per_row: usize,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *PackedBitmask) void {
+        self.allocator.free(self.words);
+        self.words = &[_]u64{};
+        self.num_nodes = 0;
+        self.words_per_row = 0;
+    }
+
+    pub fn bit(self: *const PackedBitmask, row: usize, col: usize) bool {
+        if (row >= self.num_nodes or col >= self.num_nodes) return false;
+        const idx = row * self.words_per_row + col / 64;
+        if (idx >= self.words.len) return false;
+        return (self.words[idx] & (@as(u64, 1) << @intCast(col % 64))) != 0;
+    }
+};
+
+pub const GraphBatchEncodeBitmaskResult = struct {
+    hashes: []u64,
+    re_a: []f32,
+    im_a: []f32,
+    re_b: []f32,
+    im_b: []f32,
+    bitmask: PackedBitmask,
+    edge_srcs: []i64,
+    edge_tgts: []i64,
+    node_count: usize,
+    edge_count: usize,
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *GraphBatchEncodeBitmaskResult) void {
+        self.allocator.free(self.hashes);
+        self.allocator.free(self.re_a);
+        self.allocator.free(self.im_a);
+        self.allocator.free(self.re_b);
+        self.allocator.free(self.im_b);
+        self.bitmask.deinit();
+        self.allocator.free(self.edge_srcs);
+        self.allocator.free(self.edge_tgts);
+    }
+};
+
 const GRAPH_ENCODE_CHUNK_SIZE: usize = 4096;
+
+fn setGlobalBitmaskBit(words: []u64, words_per_row: usize, row: usize, col: usize) void {
+    const idx = row * words_per_row + col / 64;
+    if (idx < words.len) words[idx] |= @as(u64, 1) << @intCast(col % 64);
+}
 
 pub fn batchEncodeGraph(
     ctx: *FutharkContext,
@@ -2037,13 +2828,13 @@ pub fn batchEncodeGraph(
         var out_edge_tgts: ?*futhark.struct_futhark_i64_1d = null;
 
         defer {
-            if (out_ids) |p| futhark.futhark_free_u64_1d(ctx.ctx, p);
-            if (out_re_a) |p| futhark.futhark_free_f32_1d(ctx.ctx, p);
-            if (out_im_a) |p| futhark.futhark_free_f32_1d(ctx.ctx, p);
-            if (out_re_b) |p| futhark.futhark_free_f32_1d(ctx.ctx, p);
-            if (out_im_b) |p| futhark.futhark_free_f32_1d(ctx.ctx, p);
-            if (out_edge_srcs) |p| futhark.futhark_free_i64_1d(ctx.ctx, p);
-            if (out_edge_tgts) |p| futhark.futhark_free_i64_1d(ctx.ctx, p);
+            if (out_ids) |p| _ = futhark.futhark_free_u64_1d(ctx.ctx, p);
+            if (out_re_a) |p| _ = futhark.futhark_free_f32_1d(ctx.ctx, p);
+            if (out_im_a) |p| _ = futhark.futhark_free_f32_1d(ctx.ctx, p);
+            if (out_re_b) |p| _ = futhark.futhark_free_f32_1d(ctx.ctx, p);
+            if (out_im_b) |p| _ = futhark.futhark_free_f32_1d(ctx.ctx, p);
+            if (out_edge_srcs) |p| _ = futhark.futhark_free_i64_1d(ctx.ctx, p);
+            if (out_edge_tgts) |p| _ = futhark.futhark_free_i64_1d(ctx.ctx, p);
         }
 
         const rc = futhark.futhark_entry_graph_batch_encode(
@@ -2215,3 +3006,313 @@ pub fn batchEncodeGraph(
     };
 }
 
+pub fn batchEncodeGraphBitmask(
+    ctx: *FutharkContext,
+    hashes: []const u64,
+    seed: u64,
+    allocator: std.mem.Allocator,
+) AccelError!GraphBatchEncodeBitmaskResult {
+    if (ctx.ctx == null) return AccelError.NullPointer;
+    if (hashes.len == 0) return AccelError.InvalidDimensions;
+
+    const total_nodes = hashes.len;
+    const words_per_row = (total_nodes + 63) / 64;
+    const total_words = std.math.mul(usize, total_nodes, words_per_row) catch return AccelError.AllocationFailed;
+    const global_words = allocator.alloc(u64, total_words) catch return AccelError.AllocationFailed;
+    errdefer allocator.free(global_words);
+    @memset(global_words, 0);
+
+    var acc_hashes = std.ArrayList(u64).init(allocator);
+    errdefer acc_hashes.deinit();
+    var acc_re_a = std.ArrayList(f32).init(allocator);
+    errdefer acc_re_a.deinit();
+    var acc_im_a = std.ArrayList(f32).init(allocator);
+    errdefer acc_im_a.deinit();
+    var acc_re_b = std.ArrayList(f32).init(allocator);
+    errdefer acc_re_b.deinit();
+    var acc_im_b = std.ArrayList(f32).init(allocator);
+    errdefer acc_im_b.deinit();
+    var acc_edge_srcs = std.ArrayList(i64).init(allocator);
+    errdefer acc_edge_srcs.deinit();
+    var acc_edge_tgts = std.ArrayList(i64).init(allocator);
+    errdefer acc_edge_tgts.deinit();
+
+    acc_hashes.ensureTotalCapacity(total_nodes) catch return AccelError.AllocationFailed;
+    acc_re_a.ensureTotalCapacity(total_nodes) catch return AccelError.AllocationFailed;
+    acc_im_a.ensureTotalCapacity(total_nodes) catch return AccelError.AllocationFailed;
+    acc_re_b.ensureTotalCapacity(total_nodes) catch return AccelError.AllocationFailed;
+    acc_im_b.ensureTotalCapacity(total_nodes) catch return AccelError.AllocationFailed;
+    acc_edge_srcs.ensureTotalCapacity(total_nodes * 3) catch return AccelError.AllocationFailed;
+    acc_edge_tgts.ensureTotalCapacity(total_nodes * 3) catch return AccelError.AllocationFailed;
+
+    var offset: usize = 0;
+    while (offset < total_nodes) {
+        const chunk_end = @min(offset + GRAPH_ENCODE_CHUNK_SIZE, total_nodes);
+        const chunk = hashes[offset..chunk_end];
+        const chunk_n = chunk.len;
+        const chunk_ne = chunk_n * 3;
+        const chunk_words_per_row = (chunk_n + 63) / 64;
+
+        var in_chunk = FutharkArray1DU64.newFromSlice(ctx, chunk) catch |err| {
+            std.debug.print("[batchEncodeGraphBitmask] chunk offset={d} upload failed: {}\n", .{ offset, err });
+            return err;
+        };
+        defer in_chunk.free(ctx);
+
+        var out_tup: ?*futhark.struct_futhark_opaque_tup8_graph_encode_bitmask = null;
+        defer {
+            if (out_tup) |p| {
+                _ = futhark.futhark_free_opaque_tup8_arr1d_u64_arr1d_f32_arr1d_f32_arr1d_f32_arr1d_f32_arr2d_u64_arr1d_i64_arr1d_i64(ctx.ctx, p);
+            }
+        }
+
+        var out_ids: ?*futhark.struct_futhark_u64_1d = null;
+        var out_re_a: ?*futhark.struct_futhark_f32_1d = null;
+        var out_im_a: ?*futhark.struct_futhark_f32_1d = null;
+        var out_re_b: ?*futhark.struct_futhark_f32_1d = null;
+        var out_im_b: ?*futhark.struct_futhark_f32_1d = null;
+        var out_bitmask: ?*futhark.struct_futhark_u64_2d = null;
+        var out_edge_srcs: ?*futhark.struct_futhark_i64_1d = null;
+        var out_edge_tgts: ?*futhark.struct_futhark_i64_1d = null;
+
+        defer {
+            if (out_ids) |p| _ = futhark.futhark_free_u64_1d(ctx.ctx, p);
+            if (out_re_a) |p| _ = futhark.futhark_free_f32_1d(ctx.ctx, p);
+            if (out_im_a) |p| _ = futhark.futhark_free_f32_1d(ctx.ctx, p);
+            if (out_re_b) |p| _ = futhark.futhark_free_f32_1d(ctx.ctx, p);
+            if (out_im_b) |p| _ = futhark.futhark_free_f32_1d(ctx.ctx, p);
+            if (out_bitmask) |p| _ = futhark.futhark_free_u64_2d(ctx.ctx, p);
+            if (out_edge_srcs) |p| _ = futhark.futhark_free_i64_1d(ctx.ctx, p);
+            if (out_edge_tgts) |p| _ = futhark.futhark_free_i64_1d(ctx.ctx, p);
+        }
+
+        const rc = futhark.futhark_entry_graph_batch_encode_bitmask(
+            ctx.ctx,
+            &out_tup,
+            in_chunk.arr,
+            seed,
+        );
+        if (rc != 0) {
+            const ctx_err = futhark.futhark_context_get_error(ctx.ctx);
+            if (ctx_err) |msg| {
+                std.debug.print("[batchEncodeGraphBitmask] Futhark entry error at offset={d} n={d}: {s}\n", .{ offset, chunk_n, std.mem.span(msg) });
+            } else {
+                std.debug.print("[batchEncodeGraphBitmask] Futhark entry failed at offset={d} n={d}: rc={d}\n", .{ offset, chunk_n, rc });
+            }
+            return AccelError.FutharkForwardFailed;
+        }
+        if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+
+        const tup = out_tup orelse return AccelError.NullPointer;
+        const q0 = futhark.futhark_project_opaque_tup8_arr1d_u64_arr1d_f32_arr1d_f32_arr1d_f32_arr1d_f32_arr2d_u64_arr1d_i64_arr1d_i64_0(ctx.ctx, &out_ids, tup);
+        const q1 = futhark.futhark_project_opaque_tup8_arr1d_u64_arr1d_f32_arr1d_f32_arr1d_f32_arr1d_f32_arr2d_u64_arr1d_i64_arr1d_i64_1(ctx.ctx, &out_re_a, tup);
+        const q2 = futhark.futhark_project_opaque_tup8_arr1d_u64_arr1d_f32_arr1d_f32_arr1d_f32_arr1d_f32_arr2d_u64_arr1d_i64_arr1d_i64_2(ctx.ctx, &out_im_a, tup);
+        const q3 = futhark.futhark_project_opaque_tup8_arr1d_u64_arr1d_f32_arr1d_f32_arr1d_f32_arr1d_f32_arr2d_u64_arr1d_i64_arr1d_i64_3(ctx.ctx, &out_re_b, tup);
+        const q4 = futhark.futhark_project_opaque_tup8_arr1d_u64_arr1d_f32_arr1d_f32_arr1d_f32_arr1d_f32_arr2d_u64_arr1d_i64_arr1d_i64_4(ctx.ctx, &out_im_b, tup);
+        const q5 = futhark.futhark_project_opaque_tup8_arr1d_u64_arr1d_f32_arr1d_f32_arr1d_f32_arr1d_f32_arr2d_u64_arr1d_i64_arr1d_i64_5(ctx.ctx, &out_bitmask, tup);
+        const q6 = futhark.futhark_project_opaque_tup8_arr1d_u64_arr1d_f32_arr1d_f32_arr1d_f32_arr1d_f32_arr2d_u64_arr1d_i64_arr1d_i64_6(ctx.ctx, &out_edge_srcs, tup);
+        const q7 = futhark.futhark_project_opaque_tup8_arr1d_u64_arr1d_f32_arr1d_f32_arr1d_f32_arr1d_f32_arr2d_u64_arr1d_i64_arr1d_i64_7(ctx.ctx, &out_edge_tgts, tup);
+        if (q0 != 0 or q1 != 0 or q2 != 0 or q3 != 0 or q4 != 0 or q5 != 0 or q6 != 0 or q7 != 0) return AccelError.FutharkForwardFailed;
+        if (out_ids == null or out_re_a == null or out_im_a == null or out_re_b == null or out_im_b == null or
+            out_bitmask == null or out_edge_srcs == null or out_edge_tgts == null) return AccelError.NullPointer;
+
+        {
+            const buf = allocator.alloc(u64, chunk_n) catch return AccelError.AllocationFailed;
+            defer allocator.free(buf);
+            if (futhark.futhark_values_u64_1d(ctx.ctx, out_ids, buf.ptr) != 0) return AccelError.FutharkValuesFailed;
+            if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+            acc_hashes.appendSlice(buf) catch return AccelError.AllocationFailed;
+        }
+
+        {
+            const buf = allocator.alloc(f32, chunk_n) catch return AccelError.AllocationFailed;
+            defer allocator.free(buf);
+            if (futhark.futhark_values_f32_1d(ctx.ctx, out_re_a, buf.ptr) != 0) return AccelError.FutharkValuesFailed;
+            if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+            acc_re_a.appendSlice(buf) catch return AccelError.AllocationFailed;
+        }
+
+        {
+            const buf = allocator.alloc(f32, chunk_n) catch return AccelError.AllocationFailed;
+            defer allocator.free(buf);
+            if (futhark.futhark_values_f32_1d(ctx.ctx, out_im_a, buf.ptr) != 0) return AccelError.FutharkValuesFailed;
+            if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+            acc_im_a.appendSlice(buf) catch return AccelError.AllocationFailed;
+        }
+
+        {
+            const buf = allocator.alloc(f32, chunk_n) catch return AccelError.AllocationFailed;
+            defer allocator.free(buf);
+            if (futhark.futhark_values_f32_1d(ctx.ctx, out_re_b, buf.ptr) != 0) return AccelError.FutharkValuesFailed;
+            if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+            acc_re_b.appendSlice(buf) catch return AccelError.AllocationFailed;
+        }
+
+        {
+            const buf = allocator.alloc(f32, chunk_n) catch return AccelError.AllocationFailed;
+            defer allocator.free(buf);
+            if (futhark.futhark_values_f32_1d(ctx.ctx, out_im_b, buf.ptr) != 0) return AccelError.FutharkValuesFailed;
+            if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+            acc_im_b.appendSlice(buf) catch return AccelError.AllocationFailed;
+        }
+
+        {
+            const buf = allocator.alloc(u64, chunk_n * chunk_words_per_row) catch return AccelError.AllocationFailed;
+            defer allocator.free(buf);
+            if (futhark.futhark_values_u64_2d(ctx.ctx, out_bitmask, buf.ptr) != 0) return AccelError.FutharkValuesFailed;
+            if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+            var r: usize = 0;
+            while (r < chunk_n) : (r += 1) {
+                const row_words = buf[r * chunk_words_per_row .. (r + 1) * chunk_words_per_row];
+                for (row_words, 0..) |word, k| {
+                    var w = word;
+                    while (w != 0) {
+                        const bit_idx: usize = @intCast(@ctz(w));
+                        const local_col = k * 64 + bit_idx;
+                        setGlobalBitmaskBit(global_words, words_per_row, offset + r, offset + local_col);
+                        w &= w - 1;
+                    }
+                }
+            }
+        }
+
+        {
+            const buf = allocator.alloc(i64, chunk_ne) catch return AccelError.AllocationFailed;
+            defer allocator.free(buf);
+            if (futhark.futhark_values_i64_1d(ctx.ctx, out_edge_srcs, buf.ptr) != 0) return AccelError.FutharkValuesFailed;
+            if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+            for (buf) |v| {
+                const adjusted: i64 = if (v >= 0) v + @as(i64, @intCast(offset)) else v;
+                acc_edge_srcs.append(adjusted) catch return AccelError.AllocationFailed;
+            }
+        }
+
+        {
+            const buf = allocator.alloc(i64, chunk_ne) catch return AccelError.AllocationFailed;
+            defer allocator.free(buf);
+            if (futhark.futhark_values_i64_1d(ctx.ctx, out_edge_tgts, buf.ptr) != 0) return AccelError.FutharkValuesFailed;
+            if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+            for (buf) |v| {
+                const adjusted: i64 = if (v >= 0) v + @as(i64, @intCast(offset)) else v;
+                acc_edge_tgts.append(adjusted) catch return AccelError.AllocationFailed;
+            }
+        }
+
+        offset = chunk_end;
+    }
+
+    const total_ne = acc_edge_srcs.items.len;
+
+    const owned_hashes = acc_hashes.toOwnedSlice() catch return AccelError.AllocationFailed;
+    errdefer allocator.free(owned_hashes);
+    const owned_re_a = acc_re_a.toOwnedSlice() catch return AccelError.AllocationFailed;
+    errdefer allocator.free(owned_re_a);
+    const owned_im_a = acc_im_a.toOwnedSlice() catch return AccelError.AllocationFailed;
+    errdefer allocator.free(owned_im_a);
+    const owned_re_b = acc_re_b.toOwnedSlice() catch return AccelError.AllocationFailed;
+    errdefer allocator.free(owned_re_b);
+    const owned_im_b = acc_im_b.toOwnedSlice() catch return AccelError.AllocationFailed;
+    errdefer allocator.free(owned_im_b);
+    const owned_edge_srcs = acc_edge_srcs.toOwnedSlice() catch return AccelError.AllocationFailed;
+    errdefer allocator.free(owned_edge_srcs);
+    const owned_edge_tgts = acc_edge_tgts.toOwnedSlice() catch return AccelError.AllocationFailed;
+
+    return GraphBatchEncodeBitmaskResult{
+        .hashes = owned_hashes,
+        .re_a = owned_re_a,
+        .im_a = owned_im_a,
+        .re_b = owned_re_b,
+        .im_b = owned_im_b,
+        .bitmask = .{
+            .words = global_words,
+            .num_nodes = total_nodes,
+            .words_per_row = words_per_row,
+            .allocator = allocator,
+        },
+        .edge_srcs = owned_edge_srcs,
+        .edge_tgts = owned_edge_tgts,
+        .node_count = total_nodes,
+        .edge_count = total_ne,
+        .allocator = allocator,
+    };
+}
+
+pub fn packBitmaskEdges(
+    ctx: *FutharkContext,
+    srcs: []const i64,
+    tgts: []const i64,
+    num_nodes: usize,
+    symmetric: bool,
+    allocator: std.mem.Allocator,
+) AccelError!PackedBitmask {
+    if (ctx.ctx == null) return AccelError.NullPointer;
+    if (num_nodes == 0) return AccelError.InvalidDimensions;
+    if (srcs.len != tgts.len) return AccelError.InvalidDimensions;
+    const words_per_row = (num_nodes + 63) / 64;
+    const words = allocator.alloc(u64, num_nodes * words_per_row) catch return AccelError.AllocationFailed;
+    errdefer allocator.free(words);
+    if (srcs.len == 0) {
+        @memset(words, 0);
+        return PackedBitmask{ .words = words, .num_nodes = num_nodes, .words_per_row = words_per_row, .allocator = allocator };
+    }
+
+    var src_arr = try FutharkArray1DI64.newFromSlice(ctx, srcs);
+    defer src_arr.free(ctx);
+    var tgt_arr = try FutharkArray1DI64.newFromSlice(ctx, tgts);
+    defer tgt_arr.free(ctx);
+
+    var out: ?*futhark.struct_futhark_u64_2d = null;
+    const rc = futhark.futhark_entry_bitmask_pack_edges(
+        ctx.ctx,
+        &out,
+        src_arr.arr,
+        tgt_arr.arr,
+        @intCast(num_nodes),
+        if (symmetric) @as(i64, 1) else @as(i64, 0),
+    );
+    if (rc != 0 or out == null) {
+        if (out) |o| _ = futhark.futhark_free_u64_2d(ctx.ctx, o);
+        return AccelError.FutharkForwardFailed;
+    }
+    defer _ = futhark.futhark_free_u64_2d(ctx.ctx, out);
+    if (futhark.futhark_values_u64_2d(ctx.ctx, out, words.ptr) != 0) return AccelError.FutharkValuesFailed;
+    if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+    return PackedBitmask{ .words = words, .num_nodes = num_nodes, .words_per_row = words_per_row, .allocator = allocator };
+}
+
+pub fn bitmaskPropagateSignalHost(
+    ctx: *FutharkContext,
+    bitmask: *const PackedBitmask,
+    signal: []const f32,
+    steps: usize,
+    decay: f32,
+    allocator: std.mem.Allocator,
+) AccelError![]f32 {
+    if (ctx.ctx == null) return AccelError.NullPointer;
+    if (bitmask.num_nodes == 0 or bitmask.words_per_row == 0) return AccelError.InvalidDimensions;
+    if (signal.len != bitmask.num_nodes) return AccelError.InvalidDimensions;
+    if (!std.math.isFinite(decay) or decay < 0.0 or decay > 1.0) return AccelError.InvalidDimensions;
+
+    var adjacency = try FutharkArray2DU64.newFromFlat(ctx, bitmask.words, bitmask.num_nodes, bitmask.words_per_row);
+    defer adjacency.free(ctx);
+    var signal_arr = try FutharkArray1DF32.newFromSlice(ctx, signal);
+    defer signal_arr.free(ctx);
+
+    var out: ?*futhark.struct_futhark_f32_1d = null;
+    const steps_i64: i64 = @intCast(steps);
+    const rc = if (steps_i64 <= 1)
+        futhark.futhark_entry_bitmask_propagate_signal(ctx.ctx, &out, adjacency.arr, signal_arr.arr)
+    else
+        futhark.futhark_entry_bitmask_propagate_steps(ctx.ctx, &out, adjacency.arr, signal_arr.arr, steps_i64, decay);
+    if (rc != 0 or out == null) {
+        if (out) |o| _ = futhark.futhark_free_f32_1d(ctx.ctx, o);
+        return AccelError.FutharkForwardFailed;
+    }
+    defer _ = futhark.futhark_free_f32_1d(ctx.ctx, out);
+
+    const result = allocator.alloc(f32, bitmask.num_nodes) catch return AccelError.AllocationFailed;
+    errdefer allocator.free(result);
+    if (futhark.futhark_values_f32_1d(ctx.ctx, out, result.ptr) != 0) return AccelError.FutharkValuesFailed;
+    if (futhark.futhark_context_sync(ctx.ctx) != 0) return AccelError.FutharkSyncFailed;
+    return result;
+}

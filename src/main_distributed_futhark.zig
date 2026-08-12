@@ -340,6 +340,92 @@ const StageMarkerState = enum {
     fail,
 };
 
+const EpochArtifactWorker = struct {
+    allocator: std.mem.Allocator,
+    trainer: *DistributedTrainerFuthark,
+    checkpoint_path: []u8,
+    mutex: std.Thread.Mutex,
+    condition: std.Thread.Condition,
+    capture_done: bool,
+    capture_failure: ?anyerror,
+    write_failure: ?anyerror,
+    thread: ?std.Thread,
+
+    fn start(
+        allocator: std.mem.Allocator,
+        trainer: *DistributedTrainerFuthark,
+        checkpoint_path: []u8,
+    ) !*EpochArtifactWorker {
+        const worker = try allocator.create(EpochArtifactWorker);
+        errdefer allocator.destroy(worker);
+        worker.* = EpochArtifactWorker{
+            .allocator = allocator,
+            .trainer = trainer,
+            .checkpoint_path = checkpoint_path,
+            .mutex = .{},
+            .condition = .{},
+            .capture_done = false,
+            .capture_failure = null,
+            .write_failure = null,
+            .thread = null,
+        };
+        worker.thread = try std.Thread.spawn(.{}, EpochArtifactWorker.run, .{worker});
+        return worker;
+    }
+
+    fn run(self: *EpochArtifactWorker) void {
+        const snapshot = self.trainer.captureCheckpointSnapshot() catch |err| {
+            self.mutex.lock();
+            self.capture_failure = err;
+            self.capture_done = true;
+            self.condition.broadcast();
+            self.mutex.unlock();
+            return;
+        };
+        self.mutex.lock();
+        self.capture_done = true;
+        self.condition.broadcast();
+        self.mutex.unlock();
+
+        DistributedTrainerFuthark.writeCheckpointSnapshotFile(snapshot, self.checkpoint_path) catch |err| {
+            self.mutex.lock();
+            self.write_failure = err;
+            self.mutex.unlock();
+        };
+        snapshot.deinit();
+        self.allocator.destroy(snapshot);
+
+        self.mutex.lock();
+        const failed = self.capture_failure != null or self.write_failure != null;
+        self.mutex.unlock();
+        if (!failed) {
+            std.debug.print("Checkpoint saved (async): {s}\n", .{self.checkpoint_path});
+        }
+    }
+
+    fn awaitCapture(self: *EpochArtifactWorker) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (!self.capture_done) {
+            self.condition.wait(&self.mutex);
+        }
+        if (self.capture_failure) |err| return err;
+    }
+
+    fn joinAndDestroy(self: *EpochArtifactWorker) ?anyerror {
+        if (self.thread) |thread| {
+            thread.join();
+            self.thread = null;
+        }
+        self.mutex.lock();
+        const failure = self.capture_failure orelse self.write_failure;
+        self.mutex.unlock();
+        self.allocator.free(self.checkpoint_path);
+        self.allocator.destroy(self);
+        return failure;
+    }
+};
+
 const STAGE_SYNC_TIMEOUT_NS: i128 = 30 * 60 * std.time.ns_per_s;
 const STAGE_SYNC_POLL_NS: u64 = 50 * std.time.ns_per_ms;
 
@@ -456,17 +542,6 @@ fn removeStageMarkers(
     }
 }
 
-/// Synchronize a CPU-side stage across ranks without using NCCL collectives.
-///
-/// The earlier implementation used an NCCL all-reduce as a process barrier.
-/// NCCL guarantees ordering for GPU work but is not a safe control-plane
-/// rendezvous for rank-local filesystem work: a rank could observe an empty
-/// global-status file before slower ranks had completed their I/O.  This is
-/// especially likely when ranks contend for a multi-gigabyte dataset volume.
-/// The durable marker protocol below makes the dependency explicit:
-/// root publishes readiness, every rank durably reports its local result, root
-/// publishes the aggregate result, and every rank acknowledges that result
-/// before root removes the markers.
 fn synchronizeStageStatus(
     allocator: std.mem.Allocator,
     coordinator: *GPUCoordinator,
@@ -1416,14 +1491,14 @@ pub fn main() !void {
         if (sample_hashes.items.len > 0) {
             const graph_ctx = &trainer.accelerator.ctx;
 
-            var gpu_result = accel_interface.batchEncodeGraph(
+            var gpu_result = accel_interface.batchEncodeGraphBitmask(
                 graph_ctx,
                 sample_hashes.items,
                 0,
                 allocator,
             ) catch |err| {
                 std.debug.print(
-                    "[Rank {d}] graph-construction: batchEncodeGraph failed: {} (n={d} hashes)\n",
+                    "[Rank {d}] graph-construction: batchEncodeGraphBitmask failed: {} (n={d} hashes)\n",
                     .{ rank, err, sample_hashes.items.len },
                 );
                 graph_stage_error = err;
@@ -1448,6 +1523,37 @@ pub fn main() !void {
                 break :graph_construction;
             };
 
+            bitmask_warmup: {
+                const warmup_node_total = gpu_result.node_count;
+                if (warmup_node_total == 0) break :bitmask_warmup;
+                const warmup_signal = allocator.alloc(f32, warmup_node_total) catch break :bitmask_warmup;
+                defer allocator.free(warmup_signal);
+                for (warmup_signal) |*value| value.* = 1.0;
+                const propagated_signal = accel_interface.bitmaskPropagateSignalHost(
+                    graph_ctx,
+                    &gpu_result.bitmask,
+                    warmup_signal,
+                    2,
+                    0.5,
+                    allocator,
+                ) catch |err| {
+                    std.debug.print(
+                        "[Rank {d}] graph-construction: bitmask signal warmup failed: {}\n",
+                        .{ rank, err },
+                    );
+                    break :bitmask_warmup;
+                };
+                defer allocator.free(propagated_signal);
+                var activation_sum: f64 = 0.0;
+                for (propagated_signal) |value| activation_sum += value;
+                if (coordinator.isRoot()) {
+                    std.debug.print(
+                        "[Rank {d}] SSRG bitmask propagation warmup: nodes={d} edges={d} mean_activation={d:.6}\n",
+                        .{ rank, gpu_result.node_count, gpu_result.edge_count, activation_sum / @as(f64, @floatFromInt(warmup_node_total)) },
+                    );
+                }
+            }
+
             if (coordinator.isRoot()) {
                 std.debug.print(
                     "[Rank {d}] Knowledge graph: {d} nodes encoded via GPU\n",
@@ -1465,16 +1571,22 @@ pub fn main() !void {
             break :graph_construction;
         };
 
-        trainer.r_gpu.distributeGraph(
+        const p2p_report = trainer.r_gpu.distributeGraphP2P(
             trainer.nsir_graph,
         ) catch |err| {
             std.debug.print(
-                "[Rank {d}] graph-construction: distributeGraph failed: {}\n",
+                "[Rank {d}] graph-construction: distributeGraphP2P failed: {}\n",
                 .{ rank, err },
             );
             graph_stage_error = err;
             break :graph_construction;
         };
+        if (p2p_report.p2p_used) {
+            std.debug.print(
+                "[Rank {d}] Graph adjacency shards staged via GPUDirect P2P: devices={d} shards={d} bytes={d} nvlink5_mesh={}\n",
+                .{ rank, p2p_report.devices_used, p2p_report.shards_staged, p2p_report.bytes_moved, p2p_report.nvlink5_mesh },
+            );
+        }
     }
 
     synchronizeStageStatus(
@@ -1505,9 +1617,25 @@ pub fn main() !void {
     var checkpoint_failures: usize = 0;
     var metrics_failures: usize = 0;
     var epoch: usize = 0;
+    var artifact_worker: ?*EpochArtifactWorker = null;
+    var pending_artifact_error: ?anyerror = null;
+    defer if (artifact_worker) |worker| {
+        _ = worker.joinAndDestroy();
+    };
 
     while (epoch < num_epochs) : (epoch += 1) {
         var epoch_timer = try std.time.Timer.start();
+
+        if (artifact_worker) |pending_worker| {
+            pending_worker.awaitCapture() catch |err| {
+                std.debug.print(
+                    "[Rank {d}] Async checkpoint capture failed before epoch {d}: {}\n",
+                    .{ rank, epoch + 1, err },
+                );
+                checkpoint_failures += 1;
+                pending_artifact_error = err;
+            };
+        }
 
         if (coordinator.isRoot()) {
             std.debug.print(
@@ -1538,6 +1666,20 @@ pub fn main() !void {
         var epoch_artifact_error: ?anyerror = null;
 
         if (coordinator.isRoot()) {
+            epoch_artifact_error = epoch_artifact_error orelse pending_artifact_error;
+            pending_artifact_error = null;
+            if (artifact_worker) |previous_worker| {
+                if (previous_worker.joinAndDestroy()) |err| {
+                    std.debug.print(
+                        "[Rank 0] Async checkpoint write failed: {}\n",
+                        .{err},
+                    );
+                    checkpoint_failures += 1;
+                    epoch_artifact_error = epoch_artifact_error orelse err;
+                }
+                artifact_worker = null;
+            }
+
             loss_history.append(.{
                 .epoch = epoch + 1,
                 .loss = average_loss,
@@ -1618,20 +1760,30 @@ pub fn main() !void {
                     break :checkpoint_creation;
                 };
 
-                trainer.saveCheckpoint(checkpoint_path) catch |err| {
+                const checkpoint_path_owned = allocator.dupe(u8, checkpoint_path) catch |err| {
                     std.debug.print(
-                        "[Rank 0] Failed to save checkpoint: {}\n",
+                        "[Rank 0] Failed to allocate checkpoint path: {}\n",
                         .{err},
                     );
-                    if (@errorReturnTrace()) |trace| {
-                        std.debug.dumpStackTrace(trace.*);
-                    }
                     checkpoint_failures += 1;
                     epoch_artifact_error = epoch_artifact_error orelse err;
                     break :checkpoint_creation;
                 };
 
-                std.debug.print("Checkpoint saved: {s}\n", .{checkpoint_path});
+                artifact_worker = EpochArtifactWorker.start(
+                    allocator,
+                    &trainer,
+                    checkpoint_path_owned,
+                ) catch |err| {
+                    allocator.free(checkpoint_path_owned);
+                    std.debug.print(
+                        "[Rank 0] Failed to start async checkpoint worker: {}\n",
+                        .{err},
+                    );
+                    checkpoint_failures += 1;
+                    epoch_artifact_error = epoch_artifact_error orelse err;
+                    break :checkpoint_creation;
+                };
             }
 
             if (epoch_artifact_error == null) {
@@ -1668,6 +1820,17 @@ pub fn main() !void {
             );
             return err;
         };
+    }
+
+    if (artifact_worker) |final_worker| {
+        if (final_worker.joinAndDestroy()) |err| {
+            std.debug.print(
+                "[Rank 0] Final async checkpoint flush failed: {}\n",
+                .{err},
+            );
+            checkpoint_failures += 1;
+        }
+        artifact_worker = null;
     }
 
     if (coordinator.isRoot()) {

@@ -477,6 +477,61 @@ pub const Ranker = struct {
         return @as(f32, @floatFromInt(matches)) / @as(f32, @floatFromInt(sig1.len));
     }
 
+    pub fn minHashBitmask(self: *const Ranker, tokens: []const u32) ![]u64 {
+        const words = (self.num_hash_functions + 63) / 64;
+        const mask = try self.allocator.alloc(u64, words);
+        @memset(mask, 0);
+        if (tokens.len == 0) return mask;
+
+        const sig = try self.minHashSignature(tokens);
+        defer self.allocator.free(sig);
+
+        var h: usize = 0;
+        while (h < self.num_hash_functions) : (h += 1) {
+            if ((sig[h] & 1) != 0) {
+                mask[h / 64] |= @as(u64, 1) << @intCast(h % 64);
+            }
+        }
+        return mask;
+    }
+
+    pub fn jaccardFromBitmasks(mask1: []const u64, mask2: []const u64, valid_bits: usize) f32 {
+        if (mask1.len != mask2.len) return 0.0;
+        if (mask1.len == 0 or valid_bits == 0) return 0.0;
+
+        const vector_len: usize = 4;
+        var matches: usize = 0;
+        var w: usize = 0;
+        while (w + vector_len <= mask1.len) : (w += vector_len) {
+            const a: @Vector(vector_len, u64) = mask1[w..][0..vector_len].*;
+            const b: @Vector(vector_len, u64) = mask2[w..][0..vector_len].*;
+            const agree = ~(a ^ b);
+            var v: usize = 0;
+            while (v < vector_len) : (v += 1) {
+                matches += @popCount(agree[v]);
+            }
+        }
+        while (w < mask1.len) : (w += 1) {
+            matches += @popCount(~(mask1[w] ^ mask2[w]));
+        }
+        const padded = mask1.len * 64;
+        const excess = padded - @min(padded, valid_bits);
+        if (excess > 0) matches -= excess;
+        const denom = @min(valid_bits, padded);
+        if (denom == 0) return 0.0;
+        const ratio = @as(f32, @floatFromInt(matches)) / @as(f32, @floatFromInt(denom));
+        const estimate = 2.0 * ratio - 1.0;
+        return math.clamp(estimate, 0.0, 1.0);
+    }
+
+    pub fn jaccardSignatureBitmask(self: *const Ranker, tokens1: []const u32, tokens2: []const u32) !f32 {
+        const mask1 = try self.minHashBitmask(tokens1);
+        defer self.allocator.free(mask1);
+        const mask2 = try self.minHashBitmask(tokens2);
+        defer self.allocator.free(mask2);
+        return jaccardFromBitmasks(mask1, mask2, self.num_hash_functions);
+    }
+
     pub fn estimateJaccard(set1: BitSet, set2: BitSet) f32 {
         const len1 = set1.bits.len;
         const len2 = set2.bits.len;
@@ -1172,4 +1227,41 @@ test "Normalize scores" {
     Ranker.normalizeScoresStatic(&scores);
     try testing.expectApproxEqAbs(@as(f32, 0.0), scores[0], @as(f32, 0.01));
     try testing.expectApproxEqAbs(@as(f32, 1.0), scores[3], @as(f32, 0.01));
+}
+
+test "MinHash bitmask signature identical sequences agree" {
+    const testing = std.testing;
+    const gpa = std.testing.allocator;
+    var ranker = try Ranker.init(gpa, 1, 128, 42);
+    defer ranker.deinit();
+    const mask1 = try ranker.minHashBitmask(&.{ 5, 6, 7, 8 });
+    defer gpa.free(mask1);
+    const mask2 = try ranker.minHashBitmask(&.{ 5, 6, 7, 8 });
+    defer gpa.free(mask2);
+    const sim = Ranker.jaccardFromBitmasks(mask1, mask2, 128);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), sim, @as(f32, 0.01));
+}
+
+test "MinHash bitmask signature disjoint sequences below one" {
+    const testing = std.testing;
+    const gpa = std.testing.allocator;
+    var ranker = try Ranker.init(gpa, 1, 128, 42);
+    defer ranker.deinit();
+    const mask1 = try ranker.minHashBitmask(&.{ 1, 2, 3, 4 });
+    defer gpa.free(mask1);
+    const mask2 = try ranker.minHashBitmask(&.{ 100, 200, 300, 400 });
+    defer gpa.free(mask2);
+    const sim = Ranker.jaccardFromBitmasks(mask1, mask2, 128);
+    try testing.expect(sim < 1.0);
+    try testing.expect(sim >= 0.0);
+}
+
+test "Jaccard signature bitmask correlates with true overlap" {
+    const testing = std.testing;
+    const gpa = std.testing.allocator;
+    var ranker = try Ranker.init(gpa, 1, 256, 7);
+    defer ranker.deinit();
+    const sim_high = try ranker.jaccardSignatureBitmask(&.{ 1, 2, 3, 4, 5 }, &.{ 1, 2, 3, 4, 5, 6 });
+    const sim_low = try ranker.jaccardSignatureBitmask(&.{ 1, 2, 3, 4, 5 }, &.{ 50, 60, 70, 80, 90 });
+    try testing.expect(sim_high > sim_low);
 }

@@ -21,6 +21,7 @@ pub const SSI = struct {
         position: u64,
         score: f32,
         anchor_hash: u64,
+        signature: u64,
 
         pub fn init(allocator: Allocator, tokens: []const u32, position: u64, score: f32, anchor_hash: u64) !Segment {
             return .{
@@ -28,6 +29,7 @@ pub const SSI = struct {
                 .position = position,
                 .score = score,
                 .anchor_hash = anchor_hash,
+                .signature = computeMinHashSignature(tokens),
             };
         }
 
@@ -45,6 +47,7 @@ pub const SSI = struct {
             state = mixHash(state, self.position);
             state = mixHash(state, @as(u64, scoreBits(self.score)));
             state = mixHash(state, self.anchor_hash);
+            state = mixHash(state, self.signature);
             state = mixHash(state, @as(u64, @intCast(self.tokens.len)));
             for (self.tokens) |tok| {
                 state = mixHash(state, tok);
@@ -128,6 +131,64 @@ pub const SSI = struct {
             state = mixHash(state, tok);
         }
         return state;
+    }
+
+    fn minHashSeedA(lane: u64) u64 {
+        return 0x9E3779B185EBCA87 +% lane *% 0xC2B2AE3D27D4EB4F +% 0x165667B19E3779F9;
+    }
+
+    fn minHashSeedB(lane: u64) u64 {
+        return 0x517CC1B727220A95 +% lane *% 0xD6E8FEB86659FD93 +% 0x2545F4914F6CDD1D;
+    }
+
+    fn minHashLaneHash(token: u32, lane: u64) u64 {
+        var h = @as(u64, token) *% minHashSeedA(lane) +% minHashSeedB(lane);
+        h = (h ^ (h >> 30)) *% 0xbf58476d1ce4e5b9;
+        h = (h ^ (h >> 27)) *% 0x94d049bb133111eb;
+        h = h ^ (h >> 31);
+        return h;
+    }
+
+    pub fn computeMinHashSignature(tokens: []const u32) u64 {
+        const vector_len: usize = 8;
+        const lane_count: usize = 64 / vector_len;
+        var minima: [lane_count]@Vector(vector_len, u64) = undefined;
+        var lane: usize = 0;
+        while (lane < lane_count) : (lane += 1) {
+            minima[lane] = @splat(std.math.maxInt(u64));
+        }
+        for (tokens) |token| {
+            lane = 0;
+            while (lane < lane_count) : (lane += 1) {
+                var hashes: @Vector(vector_len, u64) = undefined;
+                var lane_bit: usize = 0;
+                while (lane_bit < vector_len) : (lane_bit += 1) {
+                    hashes[lane_bit] = minHashLaneHash(token, lane * vector_len + lane_bit);
+                }
+                minima[lane] = @min(minima[lane], hashes);
+            }
+        }
+        var signature: u64 = 0;
+        lane = 0;
+        while (lane < lane_count) : (lane += 1) {
+            const parities = minima[lane] & @as(@Vector(vector_len, u64), @splat(1));
+            var lane_bit: usize = 0;
+            while (lane_bit < vector_len) : (lane_bit += 1) {
+                if (parities[lane_bit] != 0) {
+                    signature |= @as(u64, 1) << @intCast(lane * vector_len + lane_bit);
+                }
+            }
+        }
+        return signature;
+    }
+
+    pub fn signatureSimilarity(query_signature: u64, segment_signature: u64) f32 {
+        const mismatch = @popCount(query_signature ^ segment_signature);
+        const matches = 64 - @as(i64, @intCast(mismatch));
+        if (matches <= 0) return 0.0;
+        const ratio = @as(f32, @floatFromInt(matches)) / 64.0;
+        const estimate = 2.0 * ratio - 1.0;
+        return std.math.clamp(estimate, @as(f32, 0.0), @as(f32, 1.0));
     }
 
     fn computeAnchorHash(tokens: []const u32, position: u64) u64 {
@@ -337,7 +398,8 @@ pub const SSI = struct {
         }
         defer heap.deinit();
         const query_hash = hashTokens(query_tokens);
-        try self.traverse(self.root, query_hash, &heap, k, allocator);
+        const query_signature = computeMinHashSignature(query_tokens);
+        try self.traverse(self.root, query_hash, query_signature, &heap, k, allocator);
         const result_len = @min(k, heap.count());
         var top_n = try allocator.alloc(types.RankedSegment, result_len);
         var index = result_len;
@@ -348,18 +410,18 @@ pub const SSI = struct {
         return top_n;
     }
 
-    fn traverse(self: *const SSI, node: ?*Node, query_hash: u64, heap: anytype, k: usize, allocator: Allocator) !void {
+    fn traverse(self: *const SSI, node: ?*Node, query_hash: u64, query_signature: u64, heap: anytype, k: usize, allocator: Allocator) !void {
         if (node == null) {
             return;
         }
         const current = node.?;
         if (current.is_leaf) {
             if (current.segment) |seg| {
-                try addSegmentToHeap(seg, query_hash, heap, k, allocator);
+                try addSegmentToHeap(seg, query_hash, query_signature, heap, k, allocator);
             }
             var chain = current.collision_chain;
             while (chain) |c| {
-                try addSegmentToHeap(c.seg, query_hash, heap, k, allocator);
+                try addSegmentToHeap(c.seg, query_hash, query_signature, heap, k, allocator);
                 chain = c.next;
             }
             return;
@@ -367,14 +429,14 @@ pub const SSI = struct {
         if (current.children) |children| {
             for (children) |maybe_child| {
                 if (maybe_child) |child| {
-                    try traverse(self, child, query_hash, heap, k, allocator);
+                    try traverse(self, child, query_hash, query_signature, heap, k, allocator);
                 }
             }
         }
     }
 
-    fn addSegmentToHeap(seg: Segment, query_hash: u64, heap: anytype, k: usize, allocator: Allocator) !void {
-        const similarity = computeSimilarity(query_hash, seg.tokenHash());
+    fn addSegmentToHeap(seg: Segment, query_hash: u64, query_signature: u64, heap: anytype, k: usize, allocator: Allocator) !void {
+        const similarity = computeFusedSimilarity(query_hash, query_signature, seg.tokenHash(), seg.signature);
         if (heap.count() >= k) {
             if (heap.peek()) |top| {
                 if (similarity <= top.score) {
@@ -406,6 +468,12 @@ pub const SSI = struct {
         const intersection = @popCount(h1 & h2);
         const denom = @sqrt(@as(f32, @floatFromInt(pc1)) * @as(f32, @floatFromInt(pc2)));
         return @as(f32, @floatFromInt(intersection)) / denom;
+    }
+
+    fn computeFusedSimilarity(query_hash: u64, query_signature: u64, segment_hash: u64, segment_signature: u64) f32 {
+        const hash_cosine = computeSimilarity(query_hash, segment_hash);
+        const jaccard_estimate = signatureSimilarity(query_signature, segment_signature);
+        return 0.5 * hash_cosine + 0.5 * jaccard_estimate;
     }
 
     pub fn compact(self: *SSI) !void {
@@ -494,6 +562,7 @@ pub const SSI = struct {
         try writer.writeInt(u64, seg.position, .little);
         try writer.writeInt(u32, floatToBits(seg.score), .little);
         try writer.writeInt(u64, seg.anchor_hash, .little);
+        try writer.writeInt(u64, seg.signature, .little);
         try writer.writeInt(u64, @as(u64, seg.tokens.len), .little);
         for (seg.tokens) |tok| {
             try writer.writeInt(u32, tok, .little);
@@ -504,6 +573,7 @@ pub const SSI = struct {
         const position = try reader.readInt(u64, .little);
         const score = bitsToFloat(try reader.readInt(u32, .little));
         const anchor_hash = try reader.readInt(u64, .little);
+        const stored_signature = try reader.readInt(u64, .little);
         const token_len_raw = try reader.readInt(u64, .little);
         if (token_len_raw > std.math.maxInt(usize)) return error.InvalidData;
         const token_len: usize = @intCast(token_len_raw);
@@ -512,11 +582,14 @@ pub const SSI = struct {
         for (tokens) |*tok| {
             tok.* = try reader.readInt(u32, .little);
         }
+        const signature = computeMinHashSignature(tokens);
+        if (signature != stored_signature) return error.InvalidData;
         return .{
             .tokens = tokens,
             .position = position,
             .score = score,
             .anchor_hash = anchor_hash,
+            .signature = signature,
         };
     }
 

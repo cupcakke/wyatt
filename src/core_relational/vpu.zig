@@ -9,6 +9,284 @@ pub const Node = nsir_core.Node;
 pub const Edge = nsir_core.Edge;
 pub const EdgeQuality = nsir_core.EdgeQuality;
 
+pub const tma_buffer_alignment: usize = 128;
+pub const bitmask_row_alignment_words: usize = tma_buffer_alignment / @sizeOf(u64);
+
+pub const U64x2 = @Vector(2, u64);
+
+pub const BitmaskMatrixError = error{
+    ZeroDimension,
+    DimensionMismatch,
+    StateShapeMismatch,
+};
+
+pub const BitmaskMatrix = struct {
+    rows: usize,
+    cols: usize,
+    words_per_row: usize,
+    words: []align(tma_buffer_alignment) u64,
+    words_transposed: []align(tma_buffer_alignment) u64,
+    total_bits_set: usize,
+    allocator: Allocator,
+
+    const Self = @This();
+
+    pub fn init(allocator: Allocator, rows: usize, cols: usize) !BitmaskMatrix {
+        if (rows == 0 or cols == 0) return BitmaskMatrixError.ZeroDimension;
+        const raw_words = (cols + 63) / 64;
+        const padded_words = std.mem.alignForward(usize, raw_words, bitmask_row_alignment_words);
+        const total = try std.math.mul(usize, rows, padded_words);
+        const words = try allocator.alignedAlloc(u64, tma_buffer_alignment, total);
+        errdefer allocator.free(words);
+        const words_transposed = try allocator.alignedAlloc(u64, tma_buffer_alignment, total);
+        @memset(words, 0);
+        @memset(words_transposed, 0);
+        return BitmaskMatrix{
+            .rows = rows,
+            .cols = cols,
+            .words_per_row = padded_words,
+            .words = words,
+            .words_transposed = words_transposed,
+            .total_bits_set = 0,
+            .allocator = allocator,
+        };
+    }
+
+    pub fn initFromGraph(allocator: Allocator, graph: *SelfSimilarRelationalGraph, node_ids: []const []const u8) !BitmaskMatrix {
+        if (node_ids.len == 0) return BitmaskMatrixError.ZeroDimension;
+        var matrix = try BitmaskMatrix.init(allocator, node_ids.len, node_ids.len);
+        errdefer matrix.deinit();
+        var index_of = std.StringHashMap(usize).init(allocator);
+        defer index_of.deinit();
+        for (node_ids, 0..) |node_id, idx| {
+            try index_of.put(node_id, idx);
+            if (graph.nodes.getPtr(node_ids[idx]) == null) return error.UnknownNodeId;
+        }
+        var edge_iter = graph.edges.iterator();
+        while (edge_iter.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const src_idx = index_of.get(key.source) orelse continue;
+            const dst_idx = index_of.get(key.target) orelse continue;
+            if (entry.value_ptr.items.len == 0) continue;
+            matrix.set(src_idx, dst_idx);
+        }
+        return matrix;
+    }
+
+    pub fn deinit(self: *BitmaskMatrix) void {
+        self.allocator.free(self.words);
+        self.allocator.free(self.words_transposed);
+        self.rows = 0;
+        self.cols = 0;
+        self.words_per_row = 0;
+        self.total_bits_set = 0;
+    }
+
+    pub fn set(self: *BitmaskMatrix, row: usize, col: usize) void {
+        if (row >= self.rows or col >= self.cols) return;
+        const word_idx = row * self.words_per_row + (col >> 6);
+        const bit: u6 = @intCast(col & 63);
+        const mask = @as(u64, 1) << bit;
+        if ((self.words[word_idx] & mask) == 0) {
+            self.words[word_idx] |= mask;
+            self.words_transposed[col * self.words_per_row + (row >> 6)] |= @as(u64, 1) << @as(u6, @intCast(row & 63));
+            self.total_bits_set += 1;
+        }
+    }
+
+    pub fn get(self: *const BitmaskMatrix, row: usize, col: usize) bool {
+        if (row >= self.rows or col >= self.cols) return false;
+        const word_idx = row * self.words_per_row + (col >> 6);
+        const bit: u6 = @intCast(col & 63);
+        return (self.words[word_idx] & (@as(u64, 1) << bit)) != 0;
+    }
+
+    pub fn clearBit(self: *BitmaskMatrix, row: usize, col: usize) void {
+        if (row >= self.rows or col >= self.cols) return;
+        const word_idx = row * self.words_per_row + (col >> 6);
+        const bit: u6 = @intCast(col & 63);
+        const mask = @as(u64, 1) << bit;
+        if ((self.words[word_idx] & mask) != 0) {
+            self.words[word_idx] &= ~mask;
+            self.words_transposed[col * self.words_per_row + (row >> 6)] &= ~(@as(u64, 1) << @as(u6, @intCast(row & 63)));
+            self.total_bits_set -|= 1;
+        }
+    }
+
+    pub fn clear(self: *BitmaskMatrix) void {
+        @memset(self.words, 0);
+        @memset(self.words_transposed, 0);
+        self.total_bits_set = 0;
+    }
+
+    pub fn rowWords(self: *const BitmaskMatrix, row: usize) []const u64 {
+        if (row >= self.rows) return &.{};
+        return self.words[row * self.words_per_row ..][0..self.words_per_row];
+    }
+
+    pub fn transposedRowWords(self: *const BitmaskMatrix, col: usize) []const u64 {
+        if (col >= self.cols) return &.{};
+        return self.words_transposed[col * self.words_per_row ..][0..self.words_per_row];
+    }
+
+    pub fn stateWordCount(self: *const BitmaskMatrix) usize {
+        return self.words_per_row;
+    }
+
+    pub fn totalBytes(self: *const BitmaskMatrix) usize {
+        return self.words.len * @sizeOf(u64) * 2;
+    }
+
+    pub fn density(self: *const BitmaskMatrix) f32 {
+        const denom = @as(f64, @floatFromInt(self.rows)) * @as(f64, @floatFromInt(self.cols));
+        if (denom == 0.0) return 0.0;
+        return @floatCast(@as(f64, @floatFromInt(self.total_bits_set)) / denom);
+    }
+
+    pub fn andPopCountRow(self: *const BitmaskMatrix, row: usize, state: []const u64) u32 {
+        const row_words = self.rowWords(row);
+        if (row_words.len == 0) return 0;
+        const n = @min(row_words.len, state.len);
+        var acc: u64 = 0;
+        var w: usize = 0;
+        while (w + 2 <= n) : (w += 2) {
+            const a: U64x2 = row_words[w..][0..2].*;
+            const b: U64x2 = state[w..][0..2].*;
+            const both = a & b;
+            acc += @popCount(both[0]);
+            acc += @popCount(both[1]);
+        }
+        if (w < n) {
+            acc += @popCount(row_words[w] & state[w]);
+        }
+        return @intCast(acc);
+    }
+
+    pub fn andPopCountTransposedRow(self: *const BitmaskMatrix, col: usize, state: []const u64) u32 {
+        const row_words = self.transposedRowWords(col);
+        if (row_words.len == 0) return 0;
+        const n = @min(row_words.len, state.len);
+        var acc: u64 = 0;
+        var w: usize = 0;
+        while (w + 2 <= n) : (w += 2) {
+            const a: U64x2 = row_words[w..][0..2].*;
+            const b: U64x2 = state[w..][0..2].*;
+            const both = a & b;
+            acc += @popCount(both[0]);
+            acc += @popCount(both[1]);
+        }
+        if (w < n) {
+            acc += @popCount(row_words[w] & state[w]);
+        }
+        return @intCast(acc);
+    }
+
+    pub fn predecessorPopCounts(self: *const BitmaskMatrix, state: []const u64, counts: []u32) BitmaskMatrixError!void {
+        if (counts.len < self.cols) return BitmaskMatrixError.StateShapeMismatch;
+        if (state.len < self.words_per_row) return BitmaskMatrixError.StateShapeMismatch;
+        var col: usize = 0;
+        while (col < self.cols) : (col += 1) {
+            counts[col] = self.andPopCountTransposedRow(col, state);
+        }
+    }
+
+    pub fn booleanPropagate(self: *const BitmaskMatrix, state: []const u64, out_state: []u64) BitmaskMatrixError!void {
+        if (state.len < self.words_per_row or out_state.len < self.words_per_row) {
+            return BitmaskMatrixError.StateShapeMismatch;
+        }
+        @memset(out_state[0..self.words_per_row], 0);
+        var col: usize = 0;
+        while (col < self.cols) : (col += 1) {
+            const hits = self.andPopCountTransposedRow(col, state);
+            if (hits > 0) {
+                out_state[col >> 6] |= @as(u64, 1) << @as(u6, @intCast(col & 63));
+            }
+        }
+    }
+
+    pub fn signalPropagate(self: *const BitmaskMatrix, signal: []const f32, decay: f32, out: []f32) BitmaskMatrixError!void {
+        if (signal.len < self.cols or out.len < self.rows) return BitmaskMatrixError.StateShapeMismatch;
+        var src: usize = 0;
+        while (src < self.rows) : (src += 1) {
+            const row_words = self.words[src * self.words_per_row ..][0..self.words_per_row];
+            var acc: f32 = 0.0;
+            var w: usize = 0;
+            while (w + 2 <= self.words_per_row) : (w += 2) {
+                const block: U64x2 = row_words[w..][0..2].*;
+                var lane: usize = 0;
+                while (lane < 2) : (lane += 1) {
+                    var bits = block[lane];
+                    while (bits != 0) {
+                        const bit: u6 = @intCast(@ctz(bits));
+                        const tgt = (w + lane) * 64 + @as(usize, bit);
+                        if (tgt < self.cols) acc += signal[tgt];
+                        bits &= bits -% 1;
+                    }
+                }
+            }
+            out[src] = signal[src] + decay * acc;
+        }
+    }
+
+    pub fn accumulateWeightedCounts(self: *const BitmaskMatrix, state: []const u64, weights: []const f32, out: []f32) BitmaskMatrixError!void {
+        if (state.len < self.words_per_row) return BitmaskMatrixError.StateShapeMismatch;
+        if (weights.len < self.cols or out.len < self.cols) return BitmaskMatrixError.StateShapeMismatch;
+        var col: usize = 0;
+        while (col < self.cols) : (col += 1) {
+            const row_words = self.transposedRowWords(col);
+            var acc: f32 = 0.0;
+            var w: usize = 0;
+            while (w < self.words_per_row) : (w += 1) {
+                var bits = row_words[w] & state[w];
+                while (bits != 0) {
+                    const bit: u6 = @intCast(@ctz(bits));
+                    const src = w * 64 + @as(usize, bit);
+                    if (src < self.rows) acc += weights[src];
+                    bits &= bits -% 1;
+                }
+            }
+            out[col] = acc;
+        }
+    }
+};
+
+pub const BitmaskStateView = struct {
+    words: []u64,
+    node_count: usize,
+
+    pub fn init(buffer: []u64, node_count: usize) BitmaskStateView {
+        return BitmaskStateView{ .words = buffer, .node_count = node_count };
+    }
+
+    pub fn activate(self: *BitmaskStateView, node: usize) void {
+        if (node >= self.node_count) return;
+        self.words[node >> 6] |= @as(u64, 1) << @as(u6, @intCast(node & 63));
+    }
+
+    pub fn clear(self: *BitmaskStateView) void {
+        @memset(self.words, 0);
+    }
+
+    pub fn popCountActive(self: *const BitmaskStateView) usize {
+        var total: usize = 0;
+        const full_words = self.node_count / 64;
+        var w: usize = 0;
+        while (w + 4 <= full_words) : (w += 4) {
+            const a: @Vector(4, u64) = .{ self.words[w], self.words[w + 1], self.words[w + 2], self.words[w + 3] };
+            total += @popCount(a[0]) + @popCount(a[1]) + @popCount(a[2]) + @popCount(a[3]);
+        }
+        while (w < full_words) : (w += 1) {
+            total += @popCount(self.words[w]);
+        }
+        const tail_bits = self.node_count % 64;
+        if (tail_bits != 0 and full_words < self.words.len) {
+            const tail_mask = (@as(u64, 1) << @as(u6, @intCast(tail_bits))) - 1;
+            total += @popCount(self.words[full_words] & tail_mask);
+        }
+        return total;
+    }
+};
+
 pub const VectorType = enum(u8) {
     f32x4 = 0,
     f32x8 = 1,
@@ -1425,6 +1703,8 @@ pub const VPUStatistics = struct {
     vectors_processed: usize,
     matrix_operations: usize,
     graph_operations: usize,
+    bitmask_operations: usize,
+    bitmask_popcount_lookups: usize,
 
     const Self = @This();
 
@@ -1439,6 +1719,8 @@ pub const VPUStatistics = struct {
             .vectors_processed = 0,
             .matrix_operations = 0,
             .graph_operations = 0,
+            .bitmask_operations = 0,
+            .bitmask_popcount_lookups = 0,
         };
     }
 
@@ -1452,6 +1734,8 @@ pub const VPUStatistics = struct {
         self.vectors_processed = 0;
         self.matrix_operations = 0;
         self.graph_operations = 0;
+        self.bitmask_operations = 0;
+        self.bitmask_popcount_lookups = 0;
     }
 
     pub fn clone(self: *const Self) Self {
@@ -1465,6 +1749,8 @@ pub const VPUStatistics = struct {
             .vectors_processed = self.vectors_processed,
             .matrix_operations = self.matrix_operations,
             .graph_operations = self.graph_operations,
+            .bitmask_operations = self.bitmask_operations,
+            .bitmask_popcount_lookups = self.bitmask_popcount_lookups,
         };
     }
 
@@ -1479,6 +1765,8 @@ pub const VPUStatistics = struct {
         if (self.vectors_processed > max_usize - other.vectors_processed) return false;
         if (self.matrix_operations > max_usize - other.matrix_operations) return false;
         if (self.graph_operations > max_usize - other.graph_operations) return false;
+        if (self.bitmask_operations > max_usize - other.bitmask_operations) return false;
+        if (self.bitmask_popcount_lookups > max_usize - other.bitmask_popcount_lookups) return false;
         self.operations_completed += other.operations_completed;
         self.simd_instructions_used += other.simd_instructions_used;
         self.cache_hits += other.cache_hits;
@@ -1488,6 +1776,8 @@ pub const VPUStatistics = struct {
         self.vectors_processed += other.vectors_processed;
         self.matrix_operations += other.matrix_operations;
         self.graph_operations += other.graph_operations;
+        self.bitmask_operations += other.bitmask_operations;
+        self.bitmask_popcount_lookups += other.bitmask_popcount_lookups;
         return true;
     }
 
@@ -1501,6 +1791,8 @@ pub const VPUStatistics = struct {
         self.vectors_processed +|= other.vectors_processed;
         self.matrix_operations +|= other.matrix_operations;
         self.graph_operations +|= other.graph_operations;
+        self.bitmask_operations +|= other.bitmask_operations;
+        self.bitmask_popcount_lookups +|= other.bitmask_popcount_lookups;
     }
 
     pub fn getCacheHitRate(self: *const Self) f64 {
@@ -1813,6 +2105,43 @@ pub const VPU = struct {
             self.statistics.memory_freed += ptr.len;
         }
     }
+
+    pub fn buildAdjacencyBitmask(self: *Self, graph: *SelfSimilarRelationalGraph, node_ids: []const []const u8) !BitmaskMatrix {
+        const matrix = try BitmaskMatrix.initFromGraph(self.allocator, graph, node_ids);
+        self.statistics.bitmask_operations += 1;
+        self.statistics.memory_allocated += matrix.totalBytes();
+        self.statistics.graph_operations += 1;
+        self.cycle_count += 1;
+        return matrix;
+    }
+
+    pub fn propagateBitmaskSignal(self: *Self, matrix: *const BitmaskMatrix, signal: []const f32, decay: f32, out: []f32) !void {
+        try matrix.signalPropagate(signal, decay, out);
+        self.statistics.bitmask_operations += 1;
+        self.statistics.bitmask_popcount_lookups += matrix.rows * matrix.words_per_row;
+        self.cycle_count += matrix.rows;
+    }
+
+    pub fn booleanPropagateBitmask(self: *Self, matrix: *const BitmaskMatrix, state: []const u64, out_state: []u64) !void {
+        try matrix.booleanPropagate(state, out_state);
+        self.statistics.bitmask_operations += 1;
+        self.statistics.bitmask_popcount_lookups += matrix.cols * matrix.words_per_row;
+        self.cycle_count += matrix.cols;
+    }
+
+    pub fn bitmaskPredecessorCounts(self: *Self, matrix: *const BitmaskMatrix, state: []const u64, counts: []u32) !void {
+        try matrix.predecessorPopCounts(state, counts);
+        self.statistics.bitmask_operations += 1;
+        self.statistics.bitmask_popcount_lookups += matrix.cols * matrix.words_per_row;
+        self.cycle_count += matrix.cols;
+    }
+
+    pub fn bitmaskRowIntersection(self: *Self, matrix: *const BitmaskMatrix, row: usize, state: []const u64) u32 {
+        const hits = matrix.andPopCountRow(row, state);
+        self.statistics.bitmask_popcount_lookups += matrix.words_per_row;
+        self.cycle_count += 1;
+        return hits;
+    }
 };
 
 pub const LNSValue = struct {
@@ -2019,3 +2348,121 @@ test "VectorCache put and get" {
     try std.testing.expect(entry != null);
 }
 
+test "BitmaskMatrix init set get and transpose coherence" {
+    const allocator = std.testing.allocator;
+    var matrix = try BitmaskMatrix.init(allocator, 128, 128);
+    defer matrix.deinit();
+
+    matrix.set(3, 5);
+    matrix.set(3, 127);
+    matrix.set(64, 3);
+    try std.testing.expect(matrix.get(3, 5));
+    try std.testing.expect(matrix.get(3, 127));
+    try std.testing.expect(matrix.get(64, 3));
+    try std.testing.expect(!matrix.get(5, 3));
+    try std.testing.expect(!matrix.get(0, 0));
+    try std.testing.expectEqual(@as(usize, 3), matrix.total_bits_set);
+
+    const t_row = matrix.transposedRowWords(5);
+    try std.testing.expect((t_row[0] & (@as(u64, 1) << @as(u6, 3))) != 0);
+
+    matrix.clearBit(3, 5);
+    try std.testing.expect(!matrix.get(3, 5));
+    try std.testing.expectEqual(@as(usize, 2), matrix.total_bits_set);
+
+    const base_addr = @intFromPtr(matrix.words.ptr);
+    try std.testing.expect(base_addr % tma_buffer_alignment == 0);
+    try std.testing.expect(matrix.words_per_row % bitmask_row_alignment_words == 0);
+}
+
+test "BitmaskMatrix boolean propagate and predecessor popcounts" {
+    const allocator = std.testing.allocator;
+    var matrix = try BitmaskMatrix.init(allocator, 4, 4);
+    defer matrix.deinit();
+
+    matrix.set(0, 1);
+    matrix.set(0, 2);
+    matrix.set(2, 3);
+
+    var state = try allocator.alloc(u64, matrix.stateWordCount());
+    defer allocator.free(state);
+    @memset(state, 0);
+    var view = BitmaskStateView.init(state, 4);
+    view.activate(0);
+    try std.testing.expectEqual(@as(usize, 1), view.popCountActive());
+
+    var out_state = try allocator.alloc(u64, matrix.stateWordCount());
+    defer allocator.free(out_state);
+    try matrix.booleanPropagate(state, out_state);
+    try std.testing.expect((out_state[0] & (@as(u64, 1) << @as(u6, 1))) != 0);
+    try std.testing.expect((out_state[0] & (@as(u64, 1) << @as(u6, 2))) != 0);
+    try std.testing.expect((out_state[0] & @as(u64, 1)) == 0);
+
+    var counts = [_]u32{0} ** 4;
+    try matrix.predecessorPopCounts(state, &counts);
+    try std.testing.expectEqual(@as(u32, 0), counts[0]);
+    try std.testing.expectEqual(@as(u32, 1), counts[1]);
+    try std.testing.expectEqual(@as(u32, 1), counts[2]);
+    try std.testing.expectEqual(@as(u32, 0), counts[3]);
+
+    try std.testing.expectEqual(@as(u32, 2), matrix.andPopCountRow(0, out_state));
+}
+
+test "BitmaskMatrix signal propagate weighted accumulation" {
+    const allocator = std.testing.allocator;
+    var matrix = try BitmaskMatrix.init(allocator, 3, 3);
+    defer matrix.deinit();
+
+    matrix.set(0, 1);
+    matrix.set(0, 2);
+
+    const signal = [_]f32{ 1.0, 2.0, 4.0 };
+    var out = [_]f32{ 0.0, 0.0, 0.0 };
+    try matrix.signalPropagate(&signal, 0.5, &out);
+
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), out[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), out[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 4.0), out[2], 1e-6);
+}
+
+test "VPU adjacency bitmask build and boolean propagation statistics" {
+    const allocator = std.testing.allocator;
+    var vpu_unit = try VPU.init(allocator);
+    defer vpu_unit.deinit();
+
+    var graph = try SelfSimilarRelationalGraph.init(allocator);
+    defer graph.deinit();
+    const n1 = try Node.init(allocator, "b1", "d1", nsir_core.Qubit.initBasis0(), 0.0);
+    try graph.addNode(n1);
+    const n2 = try Node.init(allocator, "b2", "d2", nsir_core.Qubit.initBasis0(), 0.0);
+    try graph.addNode(n2);
+    const e1 = try Edge.init(allocator, "b1", "b2", .coherent, 1.0, Complex(f64).init(0.0, 0.0), 1.0);
+    try graph.addEdge("b1", "b2", e1);
+
+    const ids = [_][]const u8{ "b1", "b2" };
+    var matrix = try vpu_unit.buildAdjacencyBitmask(&graph, &ids);
+    defer matrix.deinit();
+
+    try std.testing.expect(matrix.get(0, 1));
+    try std.testing.expect(!matrix.get(1, 0));
+    try std.testing.expect(matrix.density() > 0.0);
+
+    var state = try allocator.alloc(u64, matrix.stateWordCount());
+    defer allocator.free(state);
+    @memset(state, 0);
+    state[0] = 1;
+
+    var out_state = try allocator.alloc(u64, matrix.stateWordCount());
+    defer allocator.free(out_state);
+    try vpu_unit.booleanPropagateBitmask(&matrix, state, out_state);
+    try std.testing.expect((out_state[0] & @as(u64, 2)) != 0);
+
+    const signal = [_]f32{ 1.0, 1.0 };
+    var out = [_]f32{ 0.0, 0.0 };
+    try vpu_unit.propagateBitmaskSignal(&matrix, &signal, 1.0, &out);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), out[0], 1e-6);
+
+    const stats = vpu_unit.getStatistics();
+    try std.testing.expect(stats.bitmask_operations >= 3);
+    try std.testing.expect(stats.bitmask_popcount_lookups > 0);
+}

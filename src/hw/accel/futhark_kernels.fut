@@ -17,6 +17,13 @@ let matmul_tiled [m][n][k] (a: [m][k]f32) (b: [k][n]f32): [m][n]f32 =
     ) bt
   ) a
 
+let matmul_tiled_t32 [m][n][k] (a: [m][k]f32) (b: [k][n]f32): [m][n]f32 =
+  #[incremental_flattening(only_intra)]
+  map (\a_row ->
+    let bt = transpose b
+    in map (\b_col -> reduce (+) 0f32 (map2 (*) a_row b_col)) bt
+  ) a
+
 let batched_matmul [batch][m][n][k] (a: [batch][m][k]f32) (c: [batch][k][n]f32): [batch][m][n]f32 =
   map2 (\a_mat c_mat -> matmul_tiled a_mat c_mat) a c
 
@@ -56,6 +63,32 @@ let spectral_natural_gradient [n] (gradient: [n]f32) (fisher: [n]f32) (damping: 
     let result = g / denom
     in if f32.isnan result || f32.isinf result then 0f32 else result
   ) gradient fisher
+
+let sfd_fisher_fused_row (weight: f32) (grad: f32) (momentum_state: f32) (fisher_state: f32)
+                         (learning_rate: f32) (momentum_coeff: f32) (fisher_decay: f32)
+                         (eps: f32) (grad_scale: f32): (f32, f32, f32) =
+  let safe_g0 = if f32.isnan grad || f32.isinf grad then 0f32 else grad
+  let g = f32.max (-1e4f32) (f32.min 1e4f32 (safe_g0 * grad_scale))
+  let m = momentum_coeff * momentum_state + (1f32 - momentum_coeff) * g
+  let f = fisher_decay * fisher_state + (1f32 - fisher_decay) * g * g
+  let denom = f32.sqrt (f32.max f 0f32) + f32.max eps 1e-12f32
+  let step = learning_rate * m / denom
+  let safe_step = if f32.isnan step || f32.isinf step then 0f32 else step
+  let w_next = weight - safe_step
+  let safe_w = if f32.isnan w_next || f32.isinf w_next then 0f32 else w_next
+  in (safe_w, m, f)
+
+let sfd_fisher_fused_1d [n] (weights: [n]f32) (grads: [n]f32) (moments: [n]f32) (fishers: [n]f32)
+                            (learning_rate: f32) (momentum_coeff: f32) (fisher_decay: f32)
+                            (eps: f32) (grad_scale: f32): ([n]f32, [n]f32, [n]f32) =
+  let trip = map5 (\w g m f mu_unused ->
+    let _ = mu_unused
+    in sfd_fisher_fused_row w g m f learning_rate momentum_coeff fisher_decay eps grad_scale)
+    weights grads moments fishers (replicate n 0f32)
+  let ws_out = map (\(w, _, _) -> w) trip
+  let ms_out = map (\(_, m, _) -> m) trip
+  let fs_out = map (\(_, _, f) -> f) trip
+  in (ws_out, ms_out, fs_out)
 
 let score_segments [n] (query_hash: u64) (segment_hashes: [n]u64) (base_scores: [n]f32): [n]f32 =
   map2 (\hash score ->
@@ -109,6 +142,41 @@ let rsf_flow [half] (x: [half*2]f32) (s_weight: [half][half+1]f32) (t_weight: [h
   )
   let y2 = map2 (+) x2 trans
   in (y1 ++ y2) :> [half*2]f32
+
+let rsf_flow_logdet [half] (x: [half*2]f32) (s_weight: [half][half+1]f32) (t_weight: [half][half+1]f32) (clip_min: f32) (clip_max: f32): ([half*2]f32, f32) =
+  let d = half * 2
+  let x1 = x[0:half] :> [half]f32
+  let x2 = x[half:d] :> [half]f32
+  let pre = tabulate half (\j ->
+    s_weight[j][half] + reduce (+) 0f32 (map2 (*) (s_weight[j][0:half] :> [half]f32) x2)
+  )
+  let scale = map (\raw -> f32.exp (f32.max clip_min (f32.min clip_max raw))) pre
+  let logdet = reduce (+) 0f32 (map (\raw -> f32.max clip_min (f32.min clip_max raw)) pre)
+  let y1 = map2 (*) x1 scale
+  let trans = tabulate half (\j ->
+    t_weight[j][half] + reduce (+) 0f32 (map2 (*) (t_weight[j][0:half] :> [half]f32) y1)
+  )
+  let y2 = map2 (+) x2 trans
+  in ((y1 ++ y2) :> [half*2]f32, logdet)
+
+let rsf_invert_flow [half] (y: [half*2]f32) (s_weight: [half][half+1]f32) (t_weight: [half][half+1]f32) (clip_min: f32) (clip_max: f32): [half*2]f32 =
+  let d = half * 2
+  let y1 = y[0:half] :> [half]f32
+  let y2 = y[half:d] :> [half]f32
+  let trans = tabulate half (\j ->
+    t_weight[j][half] + reduce (+) 0f32 (map2 (*) (t_weight[j][0:half] :> [half]f32) y1)
+  )
+  let x2 = map2 (-) y2 trans
+  let scale = tabulate half (\j ->
+    let raw = s_weight[j][half] + reduce (+) 0f32 (map2 (*) (s_weight[j][0:half] :> [half]f32) x2)
+    let clipped = f32.max clip_min (f32.min clip_max raw)
+    in f32.exp clipped
+  )
+  let x1 = tabulate half (\j ->
+    let s = f32.max scale[j] 1e-30f32
+    in y1[j] / s
+  )
+  in (x1 ++ x2) :> [half*2]f32
 
 let rsf_forward_layer [half] (x: [half*2]f32) (s_weight: [half][half+1]f32) (t_weight: [half][half+1]f32) (perm_indices: [half*2]i64) (clip_min: f32) (clip_max: f32): [half*2]f32 =
   let scattered = rsf_scatter x perm_indices
@@ -172,11 +240,69 @@ let rsf_backward_flow [half] (grad_out: [half*2]f32) (x: [half*2]f32) (s_weight:
   )
   in (grad_x, grad_ws, grad_wt)
 
+let rsf_backward_smr [half] (grad_out: [half*2]f32) (y_out: [half*2]f32)
+                            (s_weight: [half][half+1]f32) (t_weight: [half][half+1]f32)
+                            (clip_min: f32) (clip_max: f32) (logdet_weight: f32)
+                            : ([half*2]f32, ([half][half+1]f32, [half][half+1]f32), f32) =
+  let d = half * 2
+  let y1 = y_out[0:half] :> [half]f32
+  let y2 = y_out[half:d] :> [half]f32
+  let trans = tabulate half (\j ->
+    t_weight[j][half] + reduce (+) 0f32 (map2 (*) (t_weight[j][0:half] :> [half]f32) y1)
+  )
+  let x2 = map2 (-) y2 trans
+  let pre_scale = tabulate half (\j ->
+    s_weight[j][half] + reduce (+) 0f32 (map2 (*) (s_weight[j][0:half] :> [half]f32) x2)
+  )
+  let scale = map (\ps ->
+    let clipped = f32.max clip_min (f32.min clip_max ps)
+    in f32.exp clipped
+  ) pre_scale
+  let x1 = tabulate half (\j ->
+    let s = f32.max scale[j] 1e-30f32
+    in y1[j] / s
+  )
+  let dy1 = grad_out[0:half] :> [half]f32
+  let dy2 = grad_out[half:d] :> [half]f32
+  let dy1_total = tabulate half (\j ->
+    dy1[j] + reduce (+) 0f32 (tabulate half (\k -> t_weight[k][j] * dy2[k]))
+  )
+  let logdet_term = tabulate half (\j ->
+    let in_range = pre_scale[j] >= clip_min && pre_scale[j] <= clip_max
+    in if in_range then logdet_weight else 0f32
+  )
+  let ds = tabulate half (\j ->
+    let in_range = pre_scale[j] >= clip_min && pre_scale[j] <= clip_max
+    let base_grad = if in_range then dy1_total[j] * y1[j] else 0f32
+    in base_grad + logdet_term[j]
+  )
+  let dx1 = map2 (*) dy1_total scale
+  let dx2 = tabulate half (\j ->
+    dy2[j] + reduce (+) 0f32 (tabulate half (\k -> s_weight[k][j] * ds[k]))
+  )
+  let grad_x = (dx1 ++ dx2) :> [half*2]f32
+  let grad_ws = tabulate half (\j ->
+    tabulate (half+1) (\k -> if k < half then ds[j] * x2[k] else ds[j])
+  )
+  let grad_wt = tabulate half (\j ->
+    tabulate (half+1) (\k -> if k < half then dy2[j] * y1[k] else dy2[j])
+  )
+  let logdet = reduce (+) 0f32 (map (\ps ->
+    if ps >= clip_min && ps <= clip_max then ps else 0f32) pre_scale)
+  let _unused_x1 = x1
+  in (grad_x, (copy grad_ws, copy grad_wt), logdet)
+
 let rsf_backward_layer [half] (grad_out: [half*2]f32) (x: [half*2]f32) (s_weight: [half][half+1]f32) (t_weight: [half][half+1]f32) (perm_indices: [half*2]i64) (clip_min: f32) (clip_max: f32): ([half*2]f32, [half][half+1]f32, [half][half+1]f32) =
   let scattered_x = rsf_scatter x perm_indices
   let (grad_flow, grad_s_w, grad_t_w) = rsf_backward_flow grad_out scattered_x s_weight t_weight clip_min clip_max
   let grad_x = rsf_backward_scatter grad_flow perm_indices
   in (grad_x, grad_s_w, grad_t_w)
+
+let rsf_backward_layer_smr [half] (grad_out: [half*2]f32) (y_out: [half*2]f32) (s_weight: [half][half+1]f32) (t_weight: [half][half+1]f32) (perm_indices: [half*2]i64) (clip_min: f32) (clip_max: f32) (logdet_weight: f32): ([half*2]f32, [half][half+1]f32, [half][half+1]f32, [half*2]f32, f32) =
+  let (grad_flow, (grad_s_w, grad_t_w), logdet) = rsf_backward_smr grad_out y_out s_weight t_weight clip_min clip_max logdet_weight
+  let grad_x = rsf_backward_scatter grad_flow perm_indices
+  let x_reconstructed = rsf_invert_flow y_out s_weight t_weight clip_min clip_max
+  in (grad_x, grad_s_w, grad_t_w, x_reconstructed, logdet)
 
 let hash_sequence [m] (tokens: [m]u32): u64 =
   loop h = 14695981039346656037u64 for i < m do
@@ -256,6 +382,18 @@ let lsh_hash [n] (vec: [n]f32) (num_tables: i64) (seed: u64): [num_tables]u64 =
       in if proj > 0f32 then 1u64 else 0u64
     )
 
+let minhash_signature [n] (tokens: [n]u32) (num_perm: i64) (seed: u64): [num_perm]u64 =
+  if n == 0 then replicate (i64.max 0 num_perm) u64.highest
+  else
+    tabulate (i64.max 0 num_perm) (\p ->
+      let a = seed * 2654435761u64 + u64.i64 p * 2246822519u64 + 1u64
+      let b = seed * 40503u64 + u64.i64 p * 668265263u64
+      let min_h = reduce u64.min u64.highest (map (\tok ->
+        a * u64.u32 tok + b
+      ) tokens)
+      in min_h
+    )
+
 let rsf_relational_context [seq_len][d_model] (spectral_input: [seq_len][d_model]f32) (_temporal_input: [seq_len][d_model]f32) (value: [seq_len][d_model]f32) (s_weight: [d_model]f32) (t_weight: [d_model]f32) (_eps: f32): [seq_len][d_model]f32 =
   if seq_len == 0 || d_model == 0 then copy value
   else
@@ -297,6 +435,88 @@ let max [n] (x: [n]f32): f32 =
 let min [n] (x: [n]f32): f32 =
   if n == 0 then 0f32 else reduce f32.min f32.inf x
 
+let bitmask_word_count (n: i64): i64 =
+  let safe_n = i64.max 0 n
+  in (safe_n + 63) / 64
+
+let bitmask_legality (i: i64) (j: i64) (n: i64): bool =
+  j >= 0 && j < n && i > j && (i - j) <= 3
+
+let bitmask_self_similar_word (i: i64) (k: i64) (n: i64): u64 =
+  let base = k * 64
+  in loop mask = 0u64 for b < 64 do
+    let j = base + b
+    in if bitmask_legality i j n
+       then mask u64.| (1u64 u64.<< u64.i64 b)
+       else mask
+
+let bitmask_pack_self_similar (n: i64): [][]u64 =
+  let safe_n = i64.max 0 n
+  let w = bitmask_word_count safe_n
+  in tabulate safe_n (\i -> tabulate w (\k -> bitmask_self_similar_word i k safe_n))
+
+let bitmask_popcount_row [w] (row: [w]u64): i64 =
+  reduce (+) 0i64 (map (\x -> i64.i32 (u64.popc x)) row)
+
+let bitmask_intersect_popcount [w] (a: [w]u64) (b: [w]u64): i64 =
+  reduce (+) 0i64 (map2 (\x y -> i64.i32 (u64.popc (x u64.& y))) a b)
+
+let bitmask_rows_matmul_counts [n][w] (a: [n][w]u64) (b: [n][w]u64): [n][n]f32 =
+  let bt = transpose b
+  in map (\arow ->
+    map (\bcol -> f32.i64 (bitmask_intersect_popcount arow bcol)) bt
+  ) a
+
+let bitmask_rows_bmma [n][w] (a: [n][w]u64) (b: [n][w]u64): [n][w]u64 =
+  let bt = transpose b
+  in map (\arow ->
+    map (\k ->
+      let base = k * 64
+      in loop mask = 0u64 for bit < 64 do
+        let j = base + bit
+        in if j < n && bitmask_intersect_popcount arow bt[j] > 0
+           then mask u64.| (1u64 u64.<< u64.i64 bit)
+           else mask
+    ) (iota w)
+  ) a
+
+let bitmask_signal_propagate [n][w] (adjacency: [n][w]u64) (signal: [n]f32): [n]f32 =
+  map (\i ->
+    let row = adjacency[i]
+    in loop acc = 0f32 for wi < w do
+      let word = row[wi]
+      let base = wi * 64
+      in loop inner = acc for b < 64 do
+        let j = base + b
+        let bit_set = (word u64.>> u64.i64 b) u64.& 1u64
+        in if bit_set != 0u64 && j < n
+           then inner + signal[j]
+           else inner
+  ) (iota n)
+
+let bitmask_signal_propagate_steps [n][w] (adjacency: [n][w]u64) (signal: [n]f32) (steps: i64) (decay: f32): [n]f32 =
+  let safe_decay = f32.max 0f32 (f32.min 1f32 decay)
+  in loop cur = copy signal for _it < (i64.max 0 steps) do
+    let propagated = bitmask_signal_propagate adjacency cur
+    in map2 (\p s -> s + safe_decay * p) propagated cur
+
+let bitmask_unions [n][w] (a: [n][w]u64) (b: [n][w]u64): [n][w]u64 =
+  map2 (map2 (u64.|)) a b
+
+let bitmask_intersections [n][w] (a: [n][w]u64) (b: [n][w]u64): [n][w]u64 =
+  map2 (map2 (u64.&)) a b
+
+let bitmask_symmetric_difference [n][w] (a: [n][w]u64) (b: [n][w]u64): [n][w]u64 =
+  map2 (map2 (u64.^)) a b
+
+let bitmask_row_densities [n][w] (a: [n][w]u64): [n]f32 =
+  let total_bits = w * 64
+  in if total_bits <= 0 then replicate n 0f32
+     else map (\row -> f32.i64 (bitmask_popcount_row row) / f32.i64 total_bits) a
+
+let bitmask_query_projection [n][w] (a: [n][w]u64) (query: [w]u64): [n]i64 =
+  map (\row -> bitmask_intersect_popcount row query) a
+
 entry matmul [m][n][k] (a: [m][k]f32) (b: [k][n]f32): [m][n]f32 = matmul_tiled a b
 entry batch_matmul [b][m][n][k] (a: [b][m][k]f32) (c: [b][k][n]f32): [b][m][n]f32 = batched_matmul a c
 entry dot [n] (a: [n]f32) (b: [n]f32): f32 = dot_product a b
@@ -306,6 +526,11 @@ entry reduce_gradients [b][n] (gradients: [b][n]f32): [n]f32 = batch_reduce grad
 entry update_fisher [n] (fisher: [n]f32) (grad: [n]f32) (decay: f32): [n]f32 = fisher_diagonal_update fisher grad decay
 entry compute_natural_grad [n] (grad: [n]f32) (fisher: [n]f32) (damping: f32): [n]f32 = spectral_natural_gradient grad fisher damping
 
+entry sfd_fused_step_1d [n] (weights: [n]f32) (grads: [n]f32) (moments: [n]f32) (fishers: [n]f32)
+                            (learning_rate: f32) (momentum_coeff: f32) (fisher_decay: f32)
+                            (eps: f32) (grad_scale: f32): ([]f32, []f32, []f32) =
+  sfd_fisher_fused_1d weights grads moments fishers learning_rate momentum_coeff fisher_decay eps grad_scale
+
 entry rank_segments [n] (query_hash: u64) (segment_hashes: [n]u64) (base_scores: [n]f32): [n]f32 = score_segments query_hash segment_hashes base_scores
 entry select_topk [n] (k: i64) (scores: [n]f32): ([]f32, []i64) =
   let safe_k = i64.max 0 k
@@ -313,7 +538,16 @@ entry select_topk [n] (k: i64) (scores: [n]f32): ([]f32, []i64) =
 
 entry rsf_forward [half] (x: [half*2]f32) (s_w: [half][half+1]f32) (t_w: [half][half+1]f32) (perm: [half*2]i64) (clip_min: f32) (clip_max: f32): [half*2]f32 = rsf_forward_layer x s_w t_w perm clip_min clip_max
 entry rsf_forward_multilayer [num_layers][half] (x: [half*2]f32) (s_ws: [num_layers][half][half+1]f32) (t_ws: [num_layers][half][half+1]f32) (perms: [num_layers][half*2]i64) (clip_min: f32) (clip_max: f32): [half*2]f32 = rsf_forward_multi x s_ws t_ws perms clip_min clip_max
-entry rsf_backward [half] (grad: [half*2]f32) (x: [half*2]f32) (s_w: [half][half+1]f32) (t_w: [half][half+1]f32) (perm: [half*2]i64) (clip_min: f32) (clip_max: f32): ([half*2]f32, [half][half+1]f32, [half][half+1]f32) = rsf_backward_layer grad x s_w t_w perm clip_min clip_max
+entry rsf_backward [half] (grad: [half*2]f32) (x: [half*2]f32) (s_w: [half][half+1]f32) (t_w: [half][half+1]f32) (perm: [half*2]i64) (clip_min: f32) (clip_max: f32): ([]f32, [][]f32, [][]f32) = rsf_backward_layer grad x s_w t_w perm clip_min clip_max
+
+entry rsf_backward_smr_logdet [half] (grad: [half*2]f32) (y_out: [half*2]f32) (s_w: [half][half+1]f32) (t_w: [half][half+1]f32) (perm: [half*2]i64) (clip_min: f32) (clip_max: f32) (logdet_weight: f32): ([]f32, [][]f32, [][]f32, []f32, f32) =
+  rsf_backward_layer_smr grad y_out s_w t_w perm clip_min clip_max logdet_weight
+
+entry rsf_forward_logdet [half] (x: [half*2]f32) (s_w: [half][half+1]f32) (t_w: [half][half+1]f32) (clip_min: f32) (clip_max: f32): ([]f32, f32) =
+  rsf_flow_logdet x s_w t_w clip_min clip_max
+
+entry rsf_exact_invert [half] (y: [half*2]f32) (s_w: [half][half+1]f32) (t_w: [half][half+1]f32) (clip_min: f32) (clip_max: f32): [half*2]f32 =
+  rsf_invert_flow y s_w t_w clip_min clip_max
 
 entry ssi_hash_tokens [m] (tokens: [m]u32): u64 = hash_sequence tokens
 entry ssi_find_nearest [n][m] (tree: [n]u64) (query: [m]u32): i64 = ssi_search tree query
@@ -324,6 +558,7 @@ entry ssi_similarity [m] (query: [m]u32) (candidate: [m]u32): f32 = ssi_compute_
 
 entry compute_ngram_hashes [n] (tokens: [n]u32) (ngram_size: i64): []u64 = ngram_hash tokens ngram_size
 entry compute_lsh [n] (vec: [n]f32) (num_tables: i64) (seed: u64): [num_tables]u64 = lsh_hash vec num_tables seed
+entry compute_minhash [n] (tokens: [n]u32) (num_perm: i64) (seed: u64): []u64 = minhash_signature tokens num_perm seed
 
 entry compute_rsf_context [seq_len][d_model] (spectral_input: [seq_len][d_model]f32) (temporal_input: [seq_len][d_model]f32) (value: [seq_len][d_model]f32) (s_weight: [d_model]f32) (t_weight: [d_model]f32) (eps: f32): [seq_len][d_model]f32 = rsf_relational_context spectral_input temporal_input value s_weight t_weight eps
 
@@ -340,6 +575,36 @@ entry array_sum [n] (x: [n]f32): f32 = sum x
 entry array_mean [n] (x: [n]f32): f32 = mean x
 entry array_max [n] (x: [n]f32): f32 = max x
 entry array_min [n] (x: [n]f32): f32 = min x
+
+entry pack_bitmask_self_similar (num_nodes: i64): [][]u64 =
+  bitmask_pack_self_similar num_nodes
+
+entry bitmask_matmul_count [n][w] (a: [n][w]u64) (b: [n][w]u64): [][]f32 =
+  bitmask_rows_matmul_counts a b
+
+entry bitmask_matmul_boolean [n][w] (a: [n][w]u64) (b: [n][w]u64): [][]u64 =
+  bitmask_rows_bmma a b
+
+entry bitmask_propagate_signal [n][w] (adjacency: [n][w]u64) (signal: [n]f32): []f32 =
+  bitmask_signal_propagate adjacency signal
+
+entry bitmask_propagate_steps [n][w] (adjacency: [n][w]u64) (signal: [n]f32) (steps: i64) (decay: f32): []f32 =
+  bitmask_signal_propagate_steps adjacency signal steps decay
+
+entry bitmask_union_rows [n][w] (a: [n][w]u64) (b: [n][w]u64): [][]u64 =
+  bitmask_unions a b
+
+entry bitmask_and_rows [n][w] (a: [n][w]u64) (b: [n][w]u64): [][]u64 =
+  bitmask_intersections a b
+
+entry bitmask_xor_rows [n][w] (a: [n][w]u64) (b: [n][w]u64): [][]u64 =
+  bitmask_symmetric_difference a b
+
+entry bitmask_densities [n][w] (a: [n][w]u64): []f32 =
+  bitmask_row_densities a
+
+entry bitmask_query [n][w] (a: [n][w]u64) (query: [w]u64): []i64 =
+  bitmask_query_projection a query
 
 type complex = {re: f32, im: f32}
 
@@ -772,7 +1037,7 @@ entry rgpu_core_utilization [n] (active: [n]i64) (idle: [n]i64): [n]f32 =
 entry rgpu_gate_core_check (utilization: f32) (threshold: f32) (current_power: f32) (budget: f32): bool =
   rgpu_should_gate_core utilization threshold current_power budget
 
-entry rgpu_gate_core_check_batch [n] (utilizations: [n]f32) (threshold: f32) (current_power: f32) (budget: f32): [n]bool =
+entry rgpu_gate_core_check_batch [n] (utilizations: [n]f32) (threshold: f32) (current_power: f32) (budget: f32): []bool =
   rgpu_should_gate_core_batch utilizations threshold current_power budget
 
 entry rgpu_power_check [n] (core_powers: [n]f32) (budget: f32): (bool, f32, f32) =
@@ -841,7 +1106,7 @@ entry rgpu_edge_distribution [num_edges] (edge_sources: [num_edges]i64) (edge_ta
 entry rgpu_cross_partition_edges [num_edges] (edge_sources: [num_edges]i64) (edge_targets: [num_edges]i64) (node_partitions: []i64): i64 =
   rgpu_count_cross_partition_edges edge_sources edge_targets node_partitions
 
-entry rgpu_partition_loads [num_edges] (edge_sources: [num_edges]i64) (edge_targets: [num_edges]i64) (node_partitions: []i64) (num_cores: i64): [num_cores]i64 =
+entry rgpu_partition_loads [num_edges] (edge_sources: [num_edges]i64) (edge_targets: [num_edges]i64) (node_partitions: []i64) (num_cores: i64): []i64 =
   rgpu_compute_partition_load edge_sources edge_targets node_partitions num_cores
 
 entry rgpu_core_neighbors (core_id: i64) (grid_width: i64) (grid_height: i64): [4]i64 =
@@ -923,6 +1188,74 @@ let rsf_backward_full [n][half] (input: [n][half*2]f16) (grad_output: [n][half*2
   ) dy2_t (map f16.sum dy2_t)
   in (acc_ws, acc_wt, g_in)
 
+let rsf_backward_smr_f16 [n][half] (y_output: [n][half*2]f16) (grad_output: [n][half*2]f16)
+  (weights_s: [half][half+1]f16) (weights_t: [half][half+1]f16)
+  (clip_min: f32) (clip_max: f32) (logdet_weight: f32)
+  : ([half][half+1]f32, [half][half+1]f32, [n][half*2]f32, [n][half*2]f32, f32) =
+  let per_tok = map2 (\y_row g_row ->
+    let y1 = map f32.f16 (y_row[0:half] :> [half]f16)
+    let y2 = map f32.f16 (y_row[half:half*2] :> [half]f16)
+    let trans = map (\j ->
+      f32.f16 weights_t[j][half] + f32.sum (map2 (\w v -> f32.f16 w * v) (weights_t[j][0:half] :> [half]f16) y1)
+    ) (iota half)
+    let x2 = map2 (-) y2 trans
+    let pre_scale = map (\j ->
+      f32.f16 weights_s[j][half] + f32.sum (map2 (\w v -> f32.f16 w * v) (weights_s[j][0:half] :> [half]f16) x2)
+    ) (iota half)
+    let scale = map (\ps -> f32.exp (f32.max clip_min (f32.min clip_max ps))) pre_scale
+    let x1 = map2 (\y1_v s -> y1_v / f32.max s 1e-30f32) y1 scale
+    let dy1 = map f32.f16 (g_row[0:half] :> [half]f16)
+    let dy2 = map f32.f16 (g_row[half:half*2] :> [half]f16)
+    let dy1_total = map2 (\dy1_j j ->
+      dy1_j + f32.sum (tabulate half (\k -> f32.f16 weights_t[k][j] * dy2[k]))
+    ) dy1 (iota half)
+    let ds = map2 (\j ps ->
+      let in_range = ps >= clip_min && ps <= clip_max
+      let base = if in_range then dy1_total[j] * y1[j] else 0f32
+      let shift = if in_range then logdet_weight else 0f32
+      in base + shift
+    ) (iota half) pre_scale
+    let dx1 = map2 (*) dy1_total scale
+    let dx2_from_ds = map (\k ->
+      f32.sum (tabulate half (\j -> ds[j] * f32.f16 weights_s[j][k]))
+    ) (iota half)
+    let dx2 = map2 (+) dy2 dx2_from_ds
+    let logdet_token = f32.sum (map (\ps ->
+      if ps >= clip_min && ps <= clip_max then ps else 0f32) pre_scale)
+    in (ds, x2, dy2, y1, x1, dx1 ++ dx2 :> [half*2]f32, logdet_token)
+  ) y_output grad_output
+  let ds_all = map (\(a,_,_,_,_,_,_) -> a) per_tok
+  let x2_all = map (\(_,b,_,_,_,_,_) -> b) per_tok
+  let dy2_all = map (\(_,_,c,_,_,_,_) -> c) per_tok
+  let y1_all = map (\(_,_,_,d,_,_,_) -> d) per_tok
+  let x1_all = map (\(_,_,_,_,e,_,_) -> e) per_tok
+  let g_in = map (\(_,_,_,_,_,f,_) -> f) per_tok
+  let logdets = map (\(_,_,_,_,_,_,g) -> g) per_tok
+  let ds_t = transpose ds_all
+  let x2_t = transpose x2_all
+  let dy2_t = transpose dy2_all
+  let y1_t = transpose y1_all
+  let acc_ws = map2 (\ds_row bias ->
+    let inner = map (\x2_column -> f32.sum (map2 (*) ds_row x2_column)) x2_t
+    in inner ++ [bias] :> [half+1]f32
+  ) ds_t (map f32.sum ds_t)
+  let acc_wt = map2 (\dy2_row bias ->
+    let inner = map (\y1_column -> f32.sum (map2 (*) dy2_row y1_column)) y1_t
+    in inner ++ [bias] :> [half+1]f32
+  ) dy2_t (map f32.sum dy2_t)
+  let x_recon = map2 (\x1_row x2_row -> x1_row ++ x2_row :> [half*2]f32) x1_all x2_all
+  in (acc_ws, acc_wt, g_in, x_recon, f32.sum logdets)
+
+entry rsf_backward_register_logdet_f16 [batch_size][seq_len][half]
+  (y_outputs: [batch_size][seq_len][half*2]f16) (grad_outputs: [batch_size][seq_len][half*2]f16)
+  (weights_s: [half][half+1]f16) (weights_t: [half][half+1]f16)
+  (clip_min: f32) (clip_max: f32) (logdet_weight: f32)
+  : ([][half+1]f32, [][half+1]f32, [][][]f32, [][][]f32, f32) =
+  let flat_y = flatten y_outputs
+  let flat_g = flatten grad_outputs
+  let (gws, gwt, gin, xrecon, logdet) = rsf_backward_smr_f16 flat_y flat_g weights_s weights_t clip_min clip_max logdet_weight
+  in (gws, gwt, gin, xrecon, logdet)
+
 entry scale_matrix_f16 [rows][columns] (values: *[rows][columns]f16) (scale_factor: f16) : *[rows][columns]f16 =
   map (map (\value -> value f16.* scale_factor)) values
 
@@ -953,3 +1286,19 @@ entry graph_batch_encode [n] (data_hashes: [n]u64) (_seed: u64) : ([]u64, []f32,
     in if node_i > pred_k then node_i - pred_k - 1 else -1i64
   )
   in (copy data_hashes, re_a, im_a, re_b, im_b, edge_srcs, edge_tgts)
+
+entry graph_batch_encode_bitmask [n] (data_hashes: [n]u64) (_seed: u64) : ([]u64, []f32, []f32, []f32, []f32, [][]u64, []i64, []i64) =
+  let (re_a, im_a, re_b, im_b) = graph_derive_qubit_states data_hashes
+  let ne = n * 3
+  let edge_srcs = tabulate ne (\flat_i ->
+    let node_i = flat_i / 3
+    let pred_k = flat_i % 3
+    in if node_i > pred_k then node_i else -1i64
+  )
+  let edge_tgts = tabulate ne (\flat_i ->
+    let node_i = flat_i / 3
+    let pred_k = flat_i % 3
+    in if node_i > pred_k then node_i - pred_k - 1 else -1i64
+  )
+  let bitmask = bitmask_pack_self_similar n
+  in (copy data_hashes, re_a, im_a, re_b, im_b, bitmask, edge_srcs, edge_tgts)

@@ -485,6 +485,101 @@ fn floatBits(v: f64) u64 {
 const EdgeMap = std.HashMap(EdgeKey, ArrayList(Edge), EdgeKeyContext, std.hash_map.default_max_load_percentage);
 const EntMap = std.HashMap(PairKey, TwoQubit, PairKeyContext, std.hash_map.default_max_load_percentage);
 
+pub fn bitmaskWordCount(node_count: usize) usize {
+    return (node_count + 63) / 64;
+}
+
+pub fn bitmaskSignalPropagate(bitmask: []const u64, node_count: usize, signal: []const f32, decay: f32, out: []f32) void {
+    if (signal.len < node_count or out.len < node_count) return;
+    const words_per_row = bitmaskWordCount(node_count);
+    if (node_count == 0 or words_per_row == 0) return;
+    if (bitmask.len < node_count * words_per_row) return;
+
+    const vector_len: usize = 4;
+    var src: usize = 0;
+    while (src < node_count) : (src += 1) {
+        const row = bitmask[src * words_per_row ..][0..words_per_row];
+        var acc: f32 = 0.0;
+        var w: usize = 0;
+        while (w + vector_len <= words_per_row) : (w += vector_len) {
+            const word_block: @Vector(vector_len, u64) = row[w..][0..vector_len].*;
+            var v: usize = 0;
+            while (v < vector_len) : (v += 1) {
+                var bits = word_block[v];
+                while (bits != 0) {
+                    const bit: u6 = @intCast(@ctz(bits));
+                    const tgt = (w + v) * 64 + @as(usize, bit);
+                    if (tgt < node_count) acc += signal[tgt];
+                    bits &= bits -% 1;
+                }
+            }
+        }
+        while (w < words_per_row) : (w += 1) {
+            var bits = row[w];
+            while (bits != 0) {
+                const bit: u6 = @intCast(@ctz(bits));
+                const tgt = w * 64 + @as(usize, bit);
+                if (tgt < node_count) acc += signal[tgt];
+                bits &= bits -% 1;
+            }
+        }
+        out[src] = signal[src] + decay * acc;
+    }
+}
+
+pub fn bitmaskIntersectionCount(bitmask_a: []const u64, bitmask_b: []const u64) usize {
+    const n = @min(bitmask_a.len, bitmask_b.len);
+    const vector_len: usize = 4;
+    var total: usize = 0;
+    var i: usize = 0;
+    while (i + vector_len <= n) : (i += vector_len) {
+        const a: @Vector(vector_len, u64) = bitmask_a[i..][0..vector_len].*;
+        const b: @Vector(vector_len, u64) = bitmask_b[i..][0..vector_len].*;
+        const both = a & b;
+        var v: usize = 0;
+        while (v < vector_len) : (v += 1) total += @popCount(both[v]);
+    }
+    while (i < n) : (i += 1) total += @popCount(bitmask_a[i] & bitmask_b[i]);
+    return total;
+}
+
+pub fn bitmaskUnionInPlace(dst: []u64, src: []const u64) void {
+    const n = @min(dst.len, src.len);
+    const vector_len: usize = 4;
+    var i: usize = 0;
+    while (i + vector_len <= n) : (i += vector_len) {
+        const a: @Vector(vector_len, u64) = dst[i..][0..vector_len].*;
+        const b: @Vector(vector_len, u64) = src[i..][0..vector_len].*;
+        dst[i..][0..vector_len].* = a | b;
+    }
+    while (i < n) : (i += 1) dst[i] |= src[i];
+}
+
+pub fn bitmaskDensity(bitmask: []const u64, node_count: usize) f32 {
+    if (node_count == 0) return 0.0;
+    const words_per_row = bitmaskWordCount(node_count);
+    if (words_per_row == 0) return 0.0;
+    const row_count = @min(node_count, bitmask.len / words_per_row);
+    const tail_bits: u6 = @intCast(node_count % 64);
+    var set_bits: usize = 0;
+    var row: usize = 0;
+    while (row < row_count) : (row += 1) {
+        const row_words = bitmask[row * words_per_row ..][0..words_per_row];
+        var w: usize = 0;
+        while (w + 1 < words_per_row) : (w += 1) set_bits += @popCount(row_words[w]);
+        const last = row_words[words_per_row - 1];
+        if (tail_bits == 0) {
+            set_bits += @popCount(last);
+        } else {
+            const valid_mask = (@as(u64, 1) << tail_bits) -% 1;
+            set_bits += @popCount(last & valid_mask);
+        }
+    }
+    const total_possible = @as(f64, @floatFromInt(node_count)) * @as(f64, @floatFromInt(node_count));
+    if (total_possible <= 0.0) return 0.0;
+    return @floatCast(@as(f64, @floatFromInt(set_bits)) / total_possible);
+}
+
 pub const SelfSimilarRelationalGraph = struct {
     allocator: Allocator,
     nodes: StringHashMap(Node),
@@ -1339,6 +1434,29 @@ pub const SelfSimilarRelationalGraph = struct {
         return tensor;
     }
 
+    pub fn exportAdjacencyBitmask(self: *SelfSimilarRelationalGraph, node_ids: []const []const u8, allocator: Allocator) ![]u64 {
+        const n = node_ids.len;
+        const words_per_row = bitmaskWordCount(n);
+        const total = try std.math.mul(usize, n, words_per_row);
+        const words = try allocator.alloc(u64, if (total == 0) 1 else total);
+        @memset(words, 0);
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const s_node = self.nodes.getPtr(node_ids[i]) orelse continue;
+            var j: usize = 0;
+            while (j < n) : (j += 1) {
+                const t_node = self.nodes.getPtr(node_ids[j]) orelse continue;
+                const key = EdgeKey{ .source = s_node.id, .target = t_node.id };
+                if (self.edges.getPtr(key)) |list| {
+                    if (list.items.len > 0) {
+                        words[i * words_per_row + j / 64] |= @as(u64, 1) << @intCast(j % 64);
+                    }
+                }
+            }
+        }
+        return words;
+    }
+
     pub fn bulkImportFromGPU(
         self: *SelfSimilarRelationalGraph,
         hashes: []const u64,
@@ -1364,9 +1482,6 @@ pub const SelfSimilarRelationalGraph = struct {
             _ = try std.fmt.bufPrint(&id_bufs[i], "{x:0>16}", .{hash});
         }
 
-        // Transactional node insertion: track how many nodes were successfully
-        // added so we can roll back the entire batch on any failure, leaving
-        // the graph in a consistent state instead of partial state.
         var nodes_added: usize = 0;
         errdefer {
             var k: usize = 0;
@@ -1393,13 +1508,6 @@ pub const SelfSimilarRelationalGraph = struct {
             nodes_added += 1;
         }
 
-        // Edge insertion.  SourceNodeNotFound/TargetNodeNotFound are logged as
-        // warnings rather than silently swallowed: given that we just inserted
-        // every node in this batch, these errors should never occur.  If they
-        // do, it indicates an ABI mismatch between the Futhark output and the
-        // node-ID formatting above.  Edges that fail with these errors are
-        // skipped (with their allocations freed) so the caller still gets a
-        // valid graph; all other addEdge errors are fatal.
         var skipped_edges: usize = 0;
         for (edge_srcs, edge_tgts) |src_i64, tgt_i64| {
             if (src_i64 < 0 or tgt_i64 < 0) continue;
@@ -1426,7 +1534,6 @@ pub const SelfSimilarRelationalGraph = struct {
                         .{ src_idx, tgt_idx, @errorName(err) },
                     );
                     skipped_edges += 1;
-                    // edge_transferred stays false; defer frees the allocation.
                 },
                 else => return err,
             };
@@ -1442,6 +1549,54 @@ pub const SelfSimilarRelationalGraph = struct {
         self.markTopologyDirty();
     }
 };
+
+test "bitmask adjacency export matches edge map" {
+    const testing = std.testing;
+    var g = try SelfSimilarRelationalGraph.init(testing.allocator);
+    defer g.deinit();
+
+    const n1 = try Node.init(testing.allocator, "p", "dp", Qubit.initBasis0(), 0.0);
+    const n2 = try Node.init(testing.allocator, "q", "dq", Qubit.initBasis1(), 0.0);
+    const n3 = try Node.init(testing.allocator, "r", "dr", Qubit.initBasis0(), 0.0);
+    try g.addNode(n1);
+    try g.addNode(n2);
+    try g.addNode(n3);
+
+    const e1 = try Edge.init(testing.allocator, "p", "q", .coherent, 1.0, Complex(f64).init(0.0, 0.0), 0.0);
+    try g.addEdge("p", "q", e1);
+    const e2 = try Edge.init(testing.allocator, "q", "r", .coherent, 1.0, Complex(f64).init(0.0, 0.0), 0.0);
+    try g.addEdge("q", "r", e2);
+
+    const ids = [_][]const u8{ "p", "q", "r" };
+    const words = try g.exportAdjacencyBitmask(&ids, testing.allocator);
+    defer testing.allocator.free(words);
+
+    try testing.expectEqual(@as(usize, 3), words.len);
+    try testing.expect((words[0] & (@as(u64, 1) << 1)) != 0);
+    try testing.expect((words[0] & (@as(u64, 1) << 0)) == 0);
+    try testing.expect((words[1] & (@as(u64, 1) << 2)) != 0);
+    try testing.expect((words[2] & (@as(u64, 1) << 0)) == 0);
+}
+
+test "bitmask signal propagate accumulates neighbor activations" {
+    const testing = std.testing;
+    const words = [_]u64{ 0b010, 0b100, 0b000 };
+    const signal = [_]f32{ 1.0, 2.0, 4.0 };
+    var out: [3]f32 = undefined;
+    bitmaskSignalPropagate(&words, 3, &signal, 0.5, &out);
+    try testing.expectApproxEqAbs(@as(f32, 2.0), out[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 4.0), out[1], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 4.0), out[2], 1e-6);
+}
+
+test "bitmask intersection and density helpers" {
+    const testing = std.testing;
+    const a = [_]u64{ 0b1010, 0b1111 };
+    const b = [_]u64{ 0b0110, 0b0011 };
+    try testing.expectEqual(@as(usize, 3), bitmaskIntersectionCount(&a, &b));
+    const density = bitmaskDensity(&a, 8);
+    try testing.expect(density > 0.0 and density <= 1.0);
+}
 
 test "quantum gates basics" {
     const testing = std.testing;
@@ -1499,9 +1654,6 @@ test "graph remove edge" {
     try testing.expectEqual(@as(usize, 0), g.edgeCount());
 }
 
-// ---------------------------------------------------------------------------
-// bulkImportFromGPU tests
-// ---------------------------------------------------------------------------
 
 test "bulkImportFromGPU: empty input returns cleanly" {
     const testing = std.testing;
@@ -1518,7 +1670,6 @@ test "bulkImportFromGPU: dimension mismatch returns InvalidDimensions" {
     var g = try SelfSimilarRelationalGraph.init(testing.allocator);
     defer g.deinit();
 
-    // re_a has 2 elements but hashes has 3 — must fail before touching the graph.
     const hashes = [_]u64{ 1, 2, 3 };
     const short = [_]f32{ 1.0, 0.0 };
     const full = [_]f32{ 0.0, 0.0, 0.0 };
@@ -1526,7 +1677,6 @@ test "bulkImportFromGPU: dimension mismatch returns InvalidDimensions" {
     const result = g.bulkImportFromGPU(&hashes, &short, &full, &full, &full, &[_]i64{}, &[_]i64{});
     try testing.expectError(error.InvalidDimensions, result);
 
-    // Graph must remain completely empty — no partial state.
     try testing.expectEqual(@as(usize, 0), g.nodeCount());
     try testing.expectEqual(@as(usize, 0), g.edgeCount());
 }
@@ -1539,7 +1689,6 @@ test "bulkImportFromGPU: happy path imports nodes and valid edges" {
     const hashes = [_]u64{ 0x0000000000000001, 0x0000000000000002, 0x0000000000000003 };
     const ones = [_]f32{ 1.0, 1.0, 1.0 };
     const zeros = [_]f32{ 0.0, 0.0, 0.0 };
-    // Valid forward edges: 0→1, 1→2.
     const srcs = [_]i64{ 0, 1 };
     const tgts = [_]i64{ 1, 2 };
 
@@ -1557,20 +1706,16 @@ test "bulkImportFromGPU: invalid edges are silently filtered" {
     const hashes = [_]u64{ 0xAAAA, 0xBBBB };
     const ones = [_]f32{ 1.0, 1.0 };
     const zeros = [_]f32{ 0.0, 0.0 };
-    // self-loop (0→0), negative src (-1→1), negative tgt (0→-1), out-of-range (5→1).
     const srcs = [_]i64{ 0, -1, 0, 5 };
     const tgts = [_]i64{ 0, 1, -1, 1 };
 
     try g.bulkImportFromGPU(&hashes, &ones, &zeros, &zeros, &zeros, &srcs, &tgts);
 
     try testing.expectEqual(@as(usize, 2), g.nodeCount());
-    // Every edge should have been filtered — none connect distinct in-range nodes.
     try testing.expectEqual(@as(usize, 0), g.edgeCount());
 }
 
 test "bulkImportFromGPU: graph is clean after re-import of same hashes" {
-    // Re-importing the same hashes on top of an existing graph must not leak
-    // memory (the existing test allocator would catch double-free/leak).
     const testing = std.testing;
     var g = try SelfSimilarRelationalGraph.init(testing.allocator);
     defer g.deinit();
@@ -1584,7 +1729,6 @@ test "bulkImportFromGPU: graph is clean after re-import of same hashes" {
     try g.bulkImportFromGPU(&hashes, &ones, &zeros, &zeros, &zeros, &srcs, &tgts);
     const first_nodes = g.nodeCount();
 
-    // Second import — addNode should update existing entries, not duplicate.
     try g.bulkImportFromGPU(&hashes, &ones, &zeros, &zeros, &zeros, &srcs, &tgts);
     try testing.expectEqual(first_nodes, g.nodeCount());
 }
